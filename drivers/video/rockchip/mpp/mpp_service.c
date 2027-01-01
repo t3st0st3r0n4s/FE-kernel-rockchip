@@ -378,7 +378,8 @@ static int mpp_procfs_init(struct mpp_service *srv)
 	mpp_procfs_create_u32("timing_en", 0644, srv->procfs, &srv->timing_en);
 	/* show per device load info */
 	proc_create_single_data("load", 0444, srv->procfs, mpp_show_device_load, srv);
-	srv->load_interval = 0;
+	/* Keep the existing one-second media utilisation accounting enabled. */
+	srv->load_interval = 1000;
 	mpp_procfs_create_u32("load_interval", 0644, srv->procfs, &srv->load_interval);
 
 	return 0;

@@ -358,6 +358,12 @@ void dw_hdmi_set_cec_adap(struct dw_hdmi *hdmi, struct cec_adapter *adap);
 void dw_hdmi_qp_set_allm_enable(struct dw_hdmi_qp *hdmi_qp, bool enable);
 void dw_hdmi_qp_handle_hpd(struct dw_hdmi_qp *hdmi, bool enable);
 void dw_hdmi_qp_set_gaming_vrr_enable(struct dw_hdmi_qp *hdmi_qp, bool enable);
+void dw_hdmi_qp_afr_arm(struct dw_hdmi_qp *hdmi, bool enable,
+                       unsigned int min_hz, unsigned int max_hz);
+bool dw_hdmi_qp_afr_active(struct dw_hdmi_qp *hdmi);
+bool dw_hdmi_qp_afr_link_matches(struct dw_hdmi_qp *hdmi, bool frl,
+			       unsigned int lanes, unsigned int rate);
+bool dw_hdmi_qp_afr_owned(struct dw_hdmi_qp *hdmi);
 void dw_hdmi_qp_set_qms(struct dw_hdmi_qp *hdmi, u8 next_tfr, u8 m_const);
 u8 dw_hdmi_qp_get_next_tfr(struct dw_hdmi_qp *hdmi);
 

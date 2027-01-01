@@ -150,6 +150,7 @@ struct rockchip_drm_sub_dev {
 	struct drm_connector *connector;
 	struct device_node *of_node;
 	int (*loader_protect)(struct rockchip_drm_sub_dev *sub_dev, bool on);
+	bool (*afr_game_active)(struct rockchip_drm_sub_dev *sub_dev);
 	void (*update_vfp_for_vrr)(struct drm_connector *connector, struct drm_display_mode *mode,
 				   int vfp);
 };
@@ -367,12 +368,16 @@ struct rockchip_crtc_state {
 	struct drm_property_blob *cubic_lut_data;
 	struct drm_property_blob *dimming_data;
 
+	bool afr_game_vrr;
+	u64 afr_requested_rate; /* V3 rational, zero selects legacy ABI */
 	int request_refresh_rate;
 	int max_refresh_rate;
 	int min_refresh_rate;
 	int shift_x;
 	int shift_y;
 	int vrr_type;
+	/* One-shot active conventional → AFR startup transaction. */
+	bool afr_initial_arm;
 };
 
 #define to_rockchip_crtc_state(s) \
@@ -703,6 +708,7 @@ struct rockchip_drm_hdmi21_data {
 	struct rockchip_drm_vrr_cap vrr_cap;
 };
 
+bool rockchip_afr_game_active(struct drm_crtc *crtc);
 void rockchip_connector_update_vfp_for_vrr(struct drm_crtc *crtc, struct drm_display_mode *mode,
 					   int vfp);
 int rockchip_drm_dma_attach_device(struct drm_device *drm_dev,

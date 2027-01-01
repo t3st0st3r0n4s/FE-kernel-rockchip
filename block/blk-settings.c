@@ -6,6 +6,8 @@
 #define pr_fmt(fmt)  "%s: " fmt, __func__
 
 #include <linux/kernel.h>
+#include <linux/device.h>
+#include <linux/sizes.h>
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/bio.h>
@@ -456,6 +458,7 @@ EXPORT_SYMBOL(blk_queue_alignment_offset);
 void disk_update_readahead(struct gendisk *disk)
 {
 	struct request_queue *q = disk->queue;
+	struct device *dev;
 
 	/*
 	 * For read-ahead of large files to be effective, we need to read ahead
@@ -463,6 +466,18 @@ void disk_update_readahead(struct gendisk *disk)
 	 */
 	disk->bdi->ra_pages =
 		max(queue_io_opt(q) * 2 / PAGE_SIZE, VM_READAHEAD_PAGES);
+	/*
+	 * USB SSD bridges can advertise an excessively large optimal I/O
+	 * size. Bound the initial read-ahead without changing queue limits.
+	 */
+	if (blk_queue_nonrot(q) && disk->bdi->ra_pages > SZ_2M / PAGE_SIZE) {
+		for (dev = disk_to_dev(disk)->parent; dev; dev = dev->parent) {
+			if (dev->bus && !strcmp(dev->bus->name, "usb")) {
+				disk->bdi->ra_pages = SZ_2M / PAGE_SIZE;
+				break;
+			}
+		}
+	}
 	disk->bdi->io_pages = queue_max_sectors(q) >> (PAGE_SHIFT - 9);
 }
 EXPORT_SYMBOL_GPL(disk_update_readahead);

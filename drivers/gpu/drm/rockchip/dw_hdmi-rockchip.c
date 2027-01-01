@@ -35,6 +35,8 @@
 
 #include "rockchip_drm_drv.h"
 #include "rockchip_drm_vop.h"
+#include "afr_cadence.h"
+#include "afr_link_format.h"
 
 #define HIWORD_UPDATE(val, mask)	(val | (mask) << 16)
 
@@ -331,6 +333,11 @@ struct rockchip_hdmi {
 	struct drm_property *vsif_data;
 	struct drm_property *hdr10_plus_vsdb;
 	struct drm_property *next_tfr;
+	struct drm_property *afr_sink_caps;
+	struct drm_property *afr_mode_caps;
+	struct drm_property_blob *afr_mode_caps_blob;
+	struct drm_property *afr_mode_caps_v3;
+	struct drm_property_blob *afr_mode_caps_v3_blob;
 
 	struct drm_property_blob *mode_color_caps_ptr;
 	struct drm_property_blob *hdr_panel_blob_ptr;
@@ -1631,8 +1638,14 @@ static irqreturn_t rk3588_hdmi_thread(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
+/* Media VRR boot opt-in excludes QMS before arming. */
+static bool afr_game_vrr_opt_in;
 static int rockchip_hdmi_set_qms_next_tfr(struct rockchip_hdmi *hdmi, u64 val)
 {
+	if (val && afr_game_vrr_opt_in)
+		return -EBUSY;
+	if (val && hdmi->is_hdmi_qp && dw_hdmi_qp_afr_owned(hdmi->hdmi_qp))
+		return -EBUSY;
 	if (!hdmi->next_tfr_val && val) {
 		hdmi->vrr_state = VRR_GOTO_ENABLE;
 	} else if (hdmi->next_tfr_val && !val) {
@@ -2310,6 +2323,31 @@ static void dw_hdmi_rockchip_encoder_atomic_disable(struct drm_encoder *encoder,
 		phy_set_bus_width(hdmi->phy, 8);
 }
 
+/* Media VRR boot opt-in; actual eligibility is still required. */
+module_param_named(media_vrr, afr_game_vrr_opt_in, bool, 0400);
+MODULE_PARM_DESC(media_vrr, "Enable HDMI media VRR using Game VRR signalling on eligible physical modes");
+
+static bool afr_hdmi_game_active(struct rockchip_drm_sub_dev *sub_dev)
+{
+	struct rockchip_hdmi *hdmi = container_of(sub_dev, struct rockchip_hdmi, sub_dev);
+	const struct drm_connector_state *conn = sub_dev->connector->state;
+	const struct rockchip_drm_vrr_cap *cap = &hdmi->hdmi21_data.vrr_cap;
+
+	const struct rockchip_crtc_state *s;
+
+	if (!conn || !conn->crtc || !conn->crtc->state)
+		return false;
+	s = to_rockchip_crtc_state(conn->crtc->state);
+	return s->afr_game_vrr && !conn->hdr_output_metadata &&
+		conn->content_protection == DRM_MODE_CONTENT_PROTECTION_UNDESIRED &&
+		hdmi->is_hdmi_qp && !s->dsc_enable &&
+		!hdmi->next_tfr_val && cap->vrr_min &&
+		cap->vrr_min == s->min_refresh_rate &&
+		cap->vrr_max == s->max_refresh_rate &&
+		s->afr_requested_rate &&
+		dw_hdmi_qp_afr_active(hdmi->hdmi_qp);
+}
+
 static void dw_hdmi_rockchip_encoder_enable(struct drm_encoder *encoder)
 {
 	struct rockchip_hdmi *hdmi = to_rockchip_hdmi(encoder);
@@ -2330,6 +2368,11 @@ static void dw_hdmi_rockchip_encoder_enable(struct drm_encoder *encoder)
 		     crtc->state->adjusted_mode.crtc_clock * 1000);
 
 	if (hdmi->is_hdmi_qp) {
+		struct rockchip_crtc_state *s = to_rockchip_crtc_state(crtc->state);
+
+		if (s->afr_game_vrr)
+			dw_hdmi_qp_afr_arm(hdmi->hdmi_qp, true,
+					 s->min_refresh_rate, s->max_refresh_rate);
 		if (hdmi->link_cfg.frl_mode)
 			gpiod_direction_output(hdmi->enable_gpio, 0);
 		else
@@ -2982,6 +3025,109 @@ static void rockchip_hdmi_qms_vrr_state(struct rockchip_hdmi *hdmi,
 	}
 }
 
+/* AFR inherits the negotiated HDMI format. Revalidate the actual
+ * transport budget and sink capability; do not force another format.
+ * The normal HDMI selector/atomic check remains responsible for PHY
+ * programming and the VOP remains responsible for its native format.
+ */
+static bool afr_hdmi_sink_format_ok(struct rockchip_hdmi *hdmi,
+				  struct drm_connector *connector,
+				  struct drm_display_mode *mode,
+				  unsigned int format)
+{
+	const struct drm_display_info *info = &connector->display_info;
+	const unsigned int depth = hdmi_bus_fmt_color_depth(format);
+	const bool yuv422 = hdmi_bus_fmt_is_yuv422(format);
+	const bool yuv420 = hdmi_bus_fmt_is_yuv420(format);
+	unsigned int dc = 0;
+	unsigned int flag = 0;
+	if (!info->is_hdmi || !depth ||
+	    (drm_mode_is_420_only(info, mode) && !yuv420) ||
+	    (drm_match_cea_mode(mode) == 1 && depth != 8) ||
+	    (depth > 8 && hdmi->unsupported_deep_color))
+		return false;
+
+	if (yuv420) {
+		if (!connector->ycbcr_420_allowed || !drm_mode_is_420(info, mode))
+			return false;
+		dc = info->hdmi.y420_dc_modes;
+		switch (depth) {
+		case 10: flag = DRM_EDID_YCBCR420_DC_30; break;
+		case 12: flag = DRM_EDID_YCBCR420_DC_36; break;
+		case 16: flag = DRM_EDID_YCBCR420_DC_48; break;
+		}
+	} else if (yuv422) {
+		/* HDMI packs 422 into one character/pixel even at 10/12 bpc. */
+		if (!(info->color_formats & DRM_COLOR_FORMAT_YCBCR422))
+			return false;
+	} else if (hdmi_bus_fmt_is_yuv444(format)) {
+		if (!(info->color_formats & DRM_COLOR_FORMAT_YCBCR444))
+			return false;
+		dc = info->edid_hdmi_ycbcr444_dc_modes;
+	} else if (hdmi_bus_fmt_is_rgb(format)) {
+		dc = info->edid_hdmi_rgb444_dc_modes;
+	} else {
+		return false;
+	}
+
+	if (!yuv420 && !yuv422) {
+		switch (depth) {
+		case 10: flag = DRM_EDID_HDMI_DC_30; break;
+		case 12: flag = DRM_EDID_HDMI_DC_36; break;
+		case 16: flag = DRM_EDID_HDMI_DC_48; break;
+		}
+	}
+	if (depth > 8 && !yuv422 && (!flag || !(dc & flag)))
+		return false;
+
+	return true;
+}
+
+static bool afr_hdmi_tmds_format_ok(struct rockchip_hdmi *hdmi,
+				  struct drm_connector *connector,
+				  struct drm_display_mode *mode,
+				  unsigned int format)
+{
+	const struct drm_display_info *info = &connector->display_info;
+	unsigned int depth = hdmi_bus_fmt_color_depth(format);
+	bool yuv422 = hdmi_bus_fmt_is_yuv422(format);
+	bool yuv420 = hdmi_bus_fmt_is_yuv420(format);
+	unsigned int tmds = min(info->max_tmds_clock ?: 340000U, hdmi->max_tmdsclk);
+
+	if (!afr_hdmi_sink_format_ok(hdmi, connector, mode, format))
+		return false;
+	tmds = min(tmds, (unsigned int)HDMI20_MAX_RATE);
+	if (!info->hdmi.scdc.supported || !info->hdmi.scdc.scrambling.supported)
+		tmds = min(tmds, 340000U);
+
+	/* Mirror the existing selector: if an FRL link is selected at
+	 * HDMI 2.0's boundary, it is not a TMDS candidate.
+	 */
+	if (hdmi->hdmi21_data.max_lanes && hdmi->hdmi21_data.max_frl_rate_per_lane &&
+	    (mode->clock >= HDMI20_MAX_RATE ||
+	     !afr_tmds_clock_fits(mode->clock, depth, yuv422, yuv420,
+				 HDMI20_MAX_RATE - 1)))
+		return false;
+
+	return afr_tmds_clock_fits(mode->clock, depth, yuv422, yuv420, tmds);
+}
+
+static bool afr_hdmi_frl_format_ok(struct rockchip_hdmi *hdmi,
+				  struct drm_connector *connector,
+				  struct drm_display_mode *mode,
+				  unsigned int format,
+				  unsigned int lanes, unsigned int rate)
+{
+	const struct drm_display_info *info = &connector->display_info;
+
+	return info->hdmi.scdc.supported &&
+		(hdmi->enable_gpio || mode->clock <= HDMI20_MAX_RATE) &&
+		afr_hdmi_sink_format_ok(hdmi, connector, mode, format) &&
+		afr_frl_payload_fits(mode->clock, hdmi_bus_fmt_color_depth(format),
+			hdmi_bus_fmt_is_yuv422(format), hdmi_bus_fmt_is_yuv420(format),
+			lanes, rate);
+}
+
 static int
 dw_hdmi_rockchip_encoder_atomic_check(struct drm_encoder *encoder,
 				      struct drm_crtc_state *crtc_state,
@@ -3110,6 +3256,80 @@ secondary:
 		s->color_range = hdmi->hdmi_quant_range == HDMI_QUANTIZATION_RANGE_FULL ?
 					DRM_COLOR_YCBCR_FULL_RANGE : DRM_COLOR_YCBCR_LIMITED_RANGE;
 
+	/* AFR checks proposed state only. Existing QMS code above remains
+	 * untouched. No AFR packet writes or activation from atomic_check.
+	 */
+	if (crtc_state->vrr_enabled && afr_game_vrr_opt_in && s->afr_requested_rate) {
+		const struct drm_display_mode *m = &crtc_state->mode;
+		const struct rockchip_drm_vrr_cap *cap = &hdmi->hdmi21_data.vrr_cap;
+
+		const struct drm_crtc_state *old_crtc =
+			drm_atomic_get_old_crtc_state(crtc_state->state, crtc_state->crtc);
+
+		if (s->afr_initial_arm) {
+			const struct drm_connector_state *old_conn =
+				drm_atomic_get_old_connector_state(crtc_state->state,
+							   conn_state->connector);
+
+			if (!old_conn || old_conn->crtc != crtc_state->crtc ||
+			    old_conn->content_protection != DRM_MODE_CONTENT_PROTECTION_UNDESIRED)
+				return -EOPNOTSUPP;
+		}
+
+		if (!hdmi->is_hdmi_qp || hdmi->next_tfr_val ||
+		    hdmi->plat_data->split_mode || hdmi->plat_data->dual_connector_split ||
+		    s->dsc_enable || hdmi->link_cfg.dsc_mode ||
+		    (hdmi->link_cfg.frl_mode ?
+		     (!s->afr_requested_rate ||
+		      !afr_hdmi_frl_format_ok(hdmi, conn_state->connector, &mode,
+				hdmi->output_bus_format, hdmi->link_cfg.frl_lanes,
+				hdmi->link_cfg.rate_per_lane)) :
+		     !afr_hdmi_tmds_format_ok(hdmi, conn_state->connector, &mode,
+				hdmi->output_bus_format)) ||
+		    (s->afr_requested_rate && old_crtc && old_crtc->vrr_enabled &&
+		     !drm_atomic_crtc_needs_modeset(crtc_state) &&
+		     !dw_hdmi_qp_afr_link_matches(hdmi->hdmi_qp,
+				hdmi->link_cfg.frl_mode, hdmi->link_cfg.frl_lanes,
+				hdmi->link_cfg.rate_per_lane)) ||
+		    s->eotf != HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
+		    conn_state->hdr_output_metadata ||
+		    conn_state->content_protection != DRM_MODE_CONTENT_PROTECTION_UNDESIRED ||
+		    conn_state->connector->status != connector_status_connected ||
+		    !cap->vrr_min || cap->vrr_min > cap->vrr_max ||
+		    (u64)m->clock * 1000 < (u64)m->htotal * m->vtotal * cap->vrr_min ||
+		    (u64)m->clock * 1000 > (u64)m->htotal * m->vtotal * cap->vrr_max ||
+		    !drm_match_cea_mode(m) ||
+		    !afr_physical_base_key(m->hdisplay,m->vdisplay,m->clock,m->htotal,
+				m->vtotal,m->vsync_start-m->vdisplay) ||
+		    m->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN |
+				DRM_MODE_FLAG_3D_MASK) || m->vscan > 1) {
+			dev_info_ratelimited(hdmi->dev,
+				"AFR: eligibility rejected qp=%d qms=%llu split=%d dual=%d frl=%d dsc=%d bus=%lx eotf=%d hdr=%d cp=%llu status=%d range=%u-%u clock=%d H=%d/%d/%d/%d V=%d/%d/%d/%d flags=%x\n",
+				hdmi->is_hdmi_qp, (unsigned long long)hdmi->next_tfr_val,
+				hdmi->plat_data->split_mode, hdmi->plat_data->dual_connector_split,
+				hdmi->link_cfg.frl_mode, s->dsc_enable, bus_format, s->eotf,
+				!!conn_state->hdr_output_metadata,
+				(unsigned long long)conn_state->content_protection,
+				conn_state->connector->status, cap->vrr_min, cap->vrr_max,
+				m->clock, m->hdisplay, m->hsync_start, m->hsync_end, m->htotal,
+				m->vdisplay, m->vsync_start, m->vsync_end, m->vtotal, m->flags);
+			return -EOPNOTSUPP;
+		}
+		dev_info_ratelimited(hdmi->dev, "AFR: eligibility accepted VRR range %u-%u\n",
+				     cap->vrr_min, cap->vrr_max);
+		s->afr_game_vrr = true;
+		/* Preserve the actual sink range. VOP2 validates each target
+		 * against the live physical mode and available VTotal field.
+		 */
+		s->min_refresh_rate = cap->vrr_min;
+		s->max_refresh_rate = cap->vrr_max;
+		s->vrr_type = ROCKCHIP_VRR_VFP_MODE;
+	} else if (s->afr_game_vrr) {
+		s->afr_game_vrr = false;
+		s->min_refresh_rate = 0;
+		s->max_refresh_rate = 0;
+	}
+
 	if (hdmi->plat_data->split_mode && !secondary) {
 		hdmi = rockchip_hdmi_find_by_id(hdmi->dev->driver, !hdmi->id);
 		secondary = true;
@@ -3212,8 +3432,10 @@ dw_hdmi_rockchip_get_edid_hdmi21_info(void *data, const struct edid *edid)
 {
 	struct rockchip_hdmi *hdmi = (struct rockchip_hdmi *)data;
 
-	if (!edid)
+	if (!edid) {
+		memset(&hdmi->hdmi21_data.vrr_cap, 0, sizeof(hdmi->hdmi21_data.vrr_cap));
 		return -EINVAL;
+	}
 
 	memset(&hdmi->hdmi21_data, 0, sizeof(hdmi->hdmi21_data));
 
@@ -3498,6 +3720,124 @@ static u8 mode_color_caps_init(struct drm_connector *connector, struct drm_displ
 	return color_caps_mask;
 }
 
+/* Reuse the ordinary per-mode color capability inventory. A config is
+ * prospective if at least one of the selector's supported formats fits;
+ * the actual selected format must independently pass atomic validation.
+ */
+static bool afr_hdmi_mode_possible(struct rockchip_hdmi *hdmi,
+				      struct drm_connector *connector,
+				      struct drm_display_mode *mode,
+				      struct drm_display_info *info, bool allow_frl)
+{
+	static const unsigned int formats[] = {
+		[RGB_8BIT] = MEDIA_BUS_FMT_RGB888_1X24,
+		[RGB_10BIT] = MEDIA_BUS_FMT_RGB101010_1X30,
+		[YUV444_8BIT] = MEDIA_BUS_FMT_YUV8_1X24,
+		[YUV444_10BIT] = MEDIA_BUS_FMT_YUV10_1X30,
+		[YUV422_8BIT] = MEDIA_BUS_FMT_YUYV8_1X16,
+		[YUV422_10BIT] = MEDIA_BUS_FMT_YUYV10_1X20,
+		[YUV420_8BIT] = MEDIA_BUS_FMT_UYYVYY8_0_5X24,
+		[YUV420_10BIT] = MEDIA_BUS_FMT_UYYVYY10_0_5X30,
+	};
+	unsigned int caps = mode_color_caps_init(connector, mode, info);
+	unsigned int i;
+	unsigned int lanes = hdmi->hdmi21_data.max_lanes;
+	unsigned int rate = hdmi->hdmi21_data.max_frl_rate_per_lane;
+
+	/* Same initial rate preference as the ordinary PHY selector.
+	 * Actual trained rate is checked again after FLT_START.
+	 */
+	if (rate >= 12) {
+		lanes = 4;
+		rate = 10;
+	}
+	for (i = 0; i < ARRAY_SIZE(formats); i++) {
+		unsigned int fmt = formats[i];
+
+		if (!(caps & BIT(i)))
+			continue;
+		if (afr_hdmi_tmds_format_ok(hdmi, connector, mode, fmt))
+			return true;
+		if (allow_frl && (mode->clock >= HDMI20_MAX_RATE ||
+		    !afr_tmds_clock_fits(mode->clock, hdmi_bus_fmt_color_depth(fmt),
+					hdmi_bus_fmt_is_yuv422(fmt),
+					hdmi_bus_fmt_is_yuv420(fmt), HDMI20_MAX_RATE - 1)) &&
+		    afr_hdmi_frl_format_ok(hdmi, connector, mode, fmt, lanes, rate))
+			return true;
+	}
+	return false;
+}
+
+/* Publish prospective timing-specific support using the existing mode probe.
+ * The actual atomic state and live VOP register mask remain authoritative.
+ * RK3588's DSP_VTOTAL field is 13 bits; not a display/sink limit. */
+static void dw_hdmi_rockchip_afr_mode_caps(struct drm_connector *connector,
+                                         struct drm_display_info *info,
+                                         struct rockchip_hdmi *hdmi)
+{
+    const struct rockchip_drm_vrr_cap *range = &hdmi->hdmi21_data.vrr_cap;
+    struct drm_display_mode *m;
+    struct afr_mode_cap *records=NULL;
+    struct afr_mode_cap_v3 *generic=NULL;
+    unsigned int count=0,n=0,g=0;
+
+    if (hdmi->afr_mode_caps)
+        drm_property_replace_global_blob(connector->dev,&hdmi->afr_mode_caps_blob,
+                        0,NULL,&connector->base,hdmi->afr_mode_caps);
+    if (hdmi->afr_mode_caps_v3)
+        drm_property_replace_global_blob(connector->dev,&hdmi->afr_mode_caps_v3_blob,
+                        0,NULL,&connector->base,hdmi->afr_mode_caps_v3);
+    if ((!hdmi->afr_mode_caps && !hdmi->afr_mode_caps_v3) ||
+        !afr_game_vrr_opt_in || !hdmi->is_hdmi_qp ||
+        hdmi->plat_data->split_mode || hdmi->plat_data->dual_connector_split ||
+        connector->status != connector_status_connected || !connector->edid_blob_ptr)
+        return;
+    list_for_each_entry(m,&connector->modes,head) count++;
+    if (!count) return;
+    if (hdmi->afr_mode_caps) records=kcalloc(count,sizeof(*records),GFP_KERNEL);
+    if (hdmi->afr_mode_caps_v3) generic=kcalloc(count,sizeof(*generic),GFP_KERNEL);
+    if (!records && !generic) return;
+    list_for_each_entry(m,&connector->modes,head) {
+        struct drm_mode_modeinfo umode;
+        struct afr_mode_cap timing;
+        struct afr_media_plan restore;
+        unsigned int mask;
+        u64 key;
+        if ((m->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN |
+                         DRM_MODE_FLAG_3D_MASK)) || m->vscan>1 || m->hskew ||
+            !drm_match_cea_mode(m))
+            continue;
+        key=afr_physical_base_key(m->hdisplay,m->vdisplay,m->clock,m->htotal,
+                        m->vtotal,m->vsync_start-m->vdisplay);
+        if (!key) continue;
+        drm_mode_convert_to_umode(&umode,m);
+        timing=(struct afr_mode_cap){m->clock,m->hdisplay,m->hsync_start,m->hsync_end,
+            m->htotal,m->hskew,m->vdisplay,m->vsync_start,m->vsync_end,m->vtotal,
+            m->vscan,umode.flags,0};
+        /* Exact physical restoration must itself be feasible. 13-bit
+         * DSP_VTOTAL is the RK3588 hardware limit, not a rate restriction. */
+        if (generic && afr_hdmi_mode_possible(hdmi,connector,m,info,true) &&
+            !afr_media_plan_key(key,m->clock,m->htotal,m->vtotal,0x1fff,
+                    range->vrr_min,range->vrr_max,AFR_MEDIA_STRICT_FRAME_RANGE,&restore))
+            generic[g++]=(struct afr_mode_cap_v3){timing,range->vrr_min,range->vrr_max,0x1fff};
+        if (!records || key!=afr_rate_key(60,1) ||
+            !afr_hdmi_mode_possible(hdmi,connector,m,info,false)) continue;
+        mask=afr_transport_rate_mask(m->clock,m->htotal,m->vtotal,0x1fff,
+                                       range->vrr_min,range->vrr_max);
+        if (!mask) continue;
+        timing.mask=mask;
+        records[n++]=timing;
+    }
+    if (n)
+        drm_property_replace_global_blob(connector->dev,&hdmi->afr_mode_caps_blob,
+                            n*sizeof(*records),records,&connector->base,hdmi->afr_mode_caps);
+    if (g)
+        drm_property_replace_global_blob(connector->dev,&hdmi->afr_mode_caps_v3_blob,
+                            g*sizeof(*generic),generic,&connector->base,hdmi->afr_mode_caps_v3);
+    kfree(records);
+    kfree(generic);
+}
+
 static void dw_hdmi_rockchip_get_mode_color_caps(struct drm_connector *connector,
 						 struct drm_display_info *info,
 						 void *data)
@@ -3510,6 +3850,7 @@ static void dw_hdmi_rockchip_get_mode_color_caps(struct drm_connector *connector
 	struct mode_color_caps *caps;
 	struct drm_property *property = hdmi->mode_color_capacity;
 
+	dw_hdmi_rockchip_afr_mode_caps(connector, info, hdmi);
 	if (list_empty(&connector->modes))
 		return;
 
@@ -3881,6 +4222,27 @@ dw_hdmi_rockchip_attach_properties(struct drm_connector *connector,
 	hdmi->hdcp_state_property = prop;
 	drm_object_attach_property(&connector->base, prop, RK_IF_HDCP_ENCRYPTED_NONE);
 
+	/* Candidate discovery is separate from live CRTC capability. */
+	if (hdmi->is_hdmi_qp) {
+		prop = drm_property_create_range(connector->dev, 0,
+				AFR_SINK_CAPS_PROPERTY, 0, AFR_RATE_CAPS_KNOWN_MASK);
+		if (prop) {
+			hdmi->afr_sink_caps = prop;
+			drm_object_attach_property(&connector->base, prop, 0);
+		}
+		prop = drm_property_create(connector->dev, DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE,
+				   AFR_MODE_CAPS_PROPERTY, 0);
+		if (prop) {
+			hdmi->afr_mode_caps = prop;
+			drm_object_attach_property(&connector->base, prop, 0);
+		}
+		prop=drm_property_create(connector->dev,DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE,
+			AFR_V3_MODE_CAPS_PROPERTY,0);
+		if (prop) {
+			hdmi->afr_mode_caps_v3=prop;
+			drm_object_attach_property(&connector->base,prop,0);
+		}
+	}
 	prop = drm_property_create(connector->dev, DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE,
 				   "MODE_COLOR_CAPACITY", 0);
 	if (prop) {
@@ -3982,6 +4344,22 @@ dw_hdmi_rockchip_destroy_properties(struct drm_connector *connector,
 		hdmi->hdr10_plus_vsdb = NULL;
 	}
 
+	if (hdmi->afr_mode_caps_v3) {
+		drm_property_blob_put(hdmi->afr_mode_caps_v3_blob);
+		hdmi->afr_mode_caps_v3_blob=NULL;
+		drm_property_destroy(connector->dev,hdmi->afr_mode_caps_v3);
+		hdmi->afr_mode_caps_v3=NULL;
+	}
+	if (hdmi->afr_mode_caps) {
+		drm_property_blob_put(hdmi->afr_mode_caps_blob);
+		hdmi->afr_mode_caps_blob = NULL;
+		drm_property_destroy(connector->dev, hdmi->afr_mode_caps);
+		hdmi->afr_mode_caps = NULL;
+	}
+	if (hdmi->afr_sink_caps) {
+		drm_property_destroy(connector->dev, hdmi->afr_sink_caps);
+		hdmi->afr_sink_caps = NULL;
+	}
 	if (hdmi->next_tfr) {
 		drm_property_destroy(connector->dev, hdmi->next_tfr);
 		hdmi->next_tfr = NULL;
@@ -3997,6 +4375,10 @@ dw_hdmi_rockchip_set_property(struct drm_connector *connector,
 {
 	struct rockchip_hdmi *hdmi = (struct rockchip_hdmi *)data;
 	struct drm_mode_config *config = &connector->dev->mode_config;
+
+	if (property == hdmi->afr_sink_caps || property == hdmi->afr_mode_caps ||
+	    property == hdmi->afr_mode_caps_v3)
+		return -EPERM;
 
 	if (property == hdmi->color_depth_property) {
 		hdmi->colordepth = val;
@@ -4079,6 +4461,28 @@ dw_hdmi_rockchip_get_property(struct drm_connector *connector,
 	struct rockchip_hdmi *hdmi = (struct rockchip_hdmi *)data;
 	struct drm_display_info *info = &connector->display_info;
 	struct drm_mode_config *config = &connector->dev->mode_config;
+
+	if (property == hdmi->afr_mode_caps_v3) {
+		*val=hdmi->afr_mode_caps_v3_blob ? hdmi->afr_mode_caps_v3_blob->base.id : 0;
+		return 0;
+	}
+	if (property == hdmi->afr_mode_caps) {
+		*val = hdmi->afr_mode_caps_blob ? hdmi->afr_mode_caps_blob->base.id : 0;
+		return 0;
+	}
+	if (property == hdmi->afr_sink_caps) {
+		const struct rockchip_drm_vrr_cap *cap = &hdmi->hdmi21_data.vrr_cap;
+
+		*val = 0;
+		if (afr_game_vrr_opt_in && hdmi->is_hdmi_qp &&
+		    !hdmi->plat_data->split_mode && !hdmi->plat_data->dual_connector_split &&
+		    connector->status == connector_status_connected && connector->edid_blob_ptr)
+			/* Prospective range admission only. Each actual physical base
+			 * must independently pass the line/quantum/format/link checks.
+			 * Live VOP capability remains authoritative. */
+			*val = afr_sink_range_rate_mask(cap->vrr_min, cap->vrr_max);
+		return 0;
+	}
 
 	if (property == hdmi->color_depth_property) {
 		*val = hdmi->colordepth;
@@ -5096,6 +5500,8 @@ static int dw_hdmi_rockchip_bind(struct device *dev, struct device *master,
 
 			hdmi->sub_dev.connector = connector;
 			hdmi->sub_dev.of_node = dev->of_node;
+			hdmi->sub_dev.afr_game_active = hdmi->is_hdmi_qp ?
+				afr_hdmi_game_active : NULL;
 			rockchip_drm_register_sub_dev(&hdmi->sub_dev);
 		} else if (plat_data->connector) {
 			hdmi->sub_dev.connector = plat_data->connector;
@@ -5107,6 +5513,8 @@ static int dw_hdmi_rockchip_bind(struct device *dev, struct device *master,
 			else
 				hdmi->sub_dev.of_node = hdmi->dev->of_node;
 
+			hdmi->sub_dev.afr_game_active = hdmi->is_hdmi_qp ?
+				afr_hdmi_game_active : NULL;
 			rockchip_drm_register_sub_dev(&hdmi->sub_dev);
 		}
 
@@ -5146,7 +5554,9 @@ static int dw_hdmi_rockchip_bind(struct device *dev, struct device *master,
 	if (plat_data->connector) {
 		hdmi->sub_dev.connector = plat_data->connector;
 		hdmi->sub_dev.of_node = dev->of_node;
-		rockchip_drm_register_sub_dev(&hdmi->sub_dev);
+		hdmi->sub_dev.afr_game_active = hdmi->is_hdmi_qp ?
+				afr_hdmi_game_active : NULL;
+			rockchip_drm_register_sub_dev(&hdmi->sub_dev);
 	}
 
 	return ret;

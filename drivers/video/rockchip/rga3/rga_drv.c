@@ -5,6 +5,8 @@
  * Author: Huang Lee <Putin.li@rock-chips.com>
  */
 
+#include <linux/sysfs.h>
+#include <linux/math64.h>
 #include "rga2_reg_info.h"
 #include "rga3_reg_info.h"
 #include "rga_dma_buf.h"
@@ -1340,6 +1342,27 @@ static int init_scheduler(struct rga_scheduler_t *scheduler,
 	return 0;
 }
 
+
+/* Reuse scheduler accounting; reading does not power up the engine. */
+static ssize_t load_percent_show(struct device *dev,
+                                 struct device_attribute *attr, char *buf)
+{
+    struct rga_scheduler_t *scheduler = dev_get_drvdata(dev);
+    unsigned long flags;
+    u32 busy;
+    unsigned int load;
+
+    spin_lock_irqsave(&scheduler->irq_lock, flags);
+    busy = scheduler->timer.busy_time_record;
+    spin_unlock_irqrestore(&scheduler->irq_lock, flags);
+
+    load = min_t(u64, 100,
+        div_u64((u64)busy * 100, RGA_LOAD_INTERVAL_US));
+
+    return sysfs_emit(buf, "%u\n", load);
+}
+static DEVICE_ATTR_RO(load_percent);
+
 static int rga_drv_probe(struct platform_device *pdev)
 {
 	int ret = 0;
@@ -1494,6 +1517,10 @@ static int rga_drv_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, scheduler);
 
+	ret = device_create_file(dev, &dev_attr_load_percent);
+	if (ret)
+		dev_warn(dev, "failed to expose RGA load: %d\n", ret);
+
 	dev_info(dev, "probe successfully, irq = %d, hw_version:%s\n",
 		 scheduler->irq, scheduler->version.str);
 
@@ -1516,6 +1543,7 @@ static void rga_drv_remove(struct platform_device *pdev)
 {
 	struct rga_scheduler_t *scheduler = NULL;
 
+	device_remove_file(&pdev->dev, &dev_attr_load_percent);
 	down_write(&rga_drvdata->rwsem);
 	rga_drvdata->shutdown = true;
 

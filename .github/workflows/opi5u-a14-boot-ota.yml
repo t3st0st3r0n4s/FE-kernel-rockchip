@@ -202,8 +202,8 @@ jobs:
           gh release create "$TAG" "$ARCHIVE" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$(git rev-parse HEAD)" \
-            --title "RK3588 Kernel $VERSION | KernelSU Next $KSU_VERSION | opi5u A14" \
-            --notes "Orange Pi 5 Ultra / Android 14 rkr8. HOST PASS; BOARD validation pending. Extract the .tar.xz for the signed OTA ZIP." \
+            --title "RK3588 Kernel $VERSION | KernelSU Next $KSU_VERSION | opi5u A14 (candidate)" \
+            --notes "Orange Pi 5 Ultra / Android 14 rkr8. Cloud compile and boot-only packaging pass; kernel source: $GITHUB_SHA. The pinned October boot baseline retains its original ramdisk and command line; vendor modules and DTBO are not updated. Current kernel/ROM module ABI and boot compatibility must be qualified before installation. NOT FOR FLASHING until qualified." \
             --prerelease
 
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \

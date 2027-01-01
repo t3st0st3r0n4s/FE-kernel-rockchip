@@ -22,6 +22,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_encoder_slave.h>
@@ -46,6 +47,7 @@
 #include "dw-hdmi-qp.h"
 #include "dw-hdmi-qp-cec.h"
 #include "dw-hdmi-qp-hdcp.h"
+#include "dw-hdmi-qp-hdr10plus.h"
 
 #include <media/cec-notifier.h>
 
@@ -291,6 +293,11 @@ struct dw_hdmi_qp {
 	u8 edid[HDMI_EDID_LEN];
 	u8 vendor_info[VENDOR_INFO_LEN];
 	u32 dovi_vsif[DOVI_VSIF_LEN];
+	struct drm_property *hdr10plus_vsif_property;
+	atomic_t hdr10plus_sink_cap;
+	atomic_t hdr10plus_sink_epoch;
+	bool hdr10plus_active;
+	u32 hdr10plus_words[HDR10PLUS_VSIF_WORDS];
 
 	struct {
 		const struct dw_hdmi_qp_phy_ops *ops;
@@ -335,6 +342,15 @@ struct dw_hdmi_qp {
 
 	u8 next_tfr;
 	bool m_const;
+	bool afr_game_armed;
+	bool afr_game_active;
+	bool afr_frl_waiting;
+	bool afr_active_frl;
+	u8 afr_active_lanes, afr_active_lane_rate;
+	struct completion afr_frl_ready;
+	u32 afr_active_bus_format;
+	u8 afr_avi_vic;
+	unsigned int afr_min_hz, afr_max_hz;
 	u32 scdc_intr;
 	u32 flt_intr;
 	u32 earc_intr;
@@ -1558,6 +1574,8 @@ static void hdmi_config_AVI(struct dw_hdmi_qp *hdmi,
 		hdmi_infoframe_set_checksum(buff, 17);
 	}
 
+	/* Save the final AVI VIC, after the vendor's overrides. */
+	hdmi->afr_avi_vic = buff[7];
 	/*
 	 * The Designware IP uses a different byte format from standard
 	 * AVI info frames, though generally the bits are in the correct
@@ -1584,6 +1602,18 @@ static void hdmi_config_AVI(struct dw_hdmi_qp *hdmi,
 	hdmi_modb(hdmi, PKTSCHED_AVI_TX_EN, PKTSCHED_AVI_TX_EN, PKTSCHED_PKT_EN);
 }
 
+struct dw_hdmi_qp_connector_state {
+	struct drm_connector_state base;
+	struct drm_property_blob *hdr10plus_vsif;
+	int hdr10plus_sink_epoch;
+};
+
+static inline struct dw_hdmi_qp_connector_state *
+to_qp_connector_state(const struct drm_connector_state *state)
+{
+	return container_of(state, struct dw_hdmi_qp_connector_state, base);
+}
+
 #define VSI_PKT_TYPE		0x81
 #define VSI_PKT_VERSION		1
 #define HDMI_FORUM_OUI		0xc45dd8
@@ -1602,6 +1632,8 @@ static void hdmi_config_vendor_specific_infoframe(struct dw_hdmi_qp *hdmi,
 	struct dw_hdmi_link_config *link_cfg = NULL;
 	void *data = hdmi->plat_data->phy_data;
 
+	/* Any legacy packet writer invalidates the cached HDR10+ packet. */
+	WRITE_ONCE(hdmi->hdr10plus_active, false);
 	hdmi_modb(hdmi, 0, PKTSCHED_VSI_TX_EN, PKTSCHED_PKT_EN);
 
 	if (hdmi->dovi_vsif[0]) {
@@ -1683,6 +1715,83 @@ out:
 	hdmi_modb(hdmi, 0, PKTSCHED_VSI_FIELDRATE, PKTSCHED_PKT_CONFIG1);
 	hdmi_modb(hdmi, PKTSCHED_VSI_TX_EN, PKTSCHED_VSI_TX_EN,
 		  PKTSCHED_PKT_EN);
+}
+
+/* Only called after a state has been committed (or on bridge enable).
+ * This path never changes clocks, modes, GCP, static HDR or AVI packets.
+ */
+static void dw_hdmi_qp_commit_hdr10plus(struct dw_hdmi_qp *hdmi,
+				       const struct drm_connector_state *state,
+				       bool vrr)
+{
+	const struct hdr_output_metadata *hdr;
+	const struct dw_hdmi_qp_connector_state *qp_state;
+	u32 words[HDR10PLUS_VSIF_WORDS];
+	unsigned int cap = atomic_read(&hdmi->hdr10plus_sink_cap);
+	bool eligible = false;
+	unsigned int i;
+
+	if (state && state->connector == &hdmi->connector &&
+	    state->crtc && state->hdr_output_metadata &&
+	    state->hdr_output_metadata->length == sizeof(*hdr) &&
+	    cap && hdmi->sink_is_hdmi && !hdmi->allm_enable &&
+	    !hdmi->dovi_vsif[0] && !vrr &&
+	    !hdmi->plat_data->split_mode && !hdmi->plat_data->dual_connector_split) {
+		hdr = state->hdr_output_metadata->data;
+		qp_state = to_qp_connector_state(state);
+		if (hdr->hdmi_metadata_type1.eotf == HDMI_EOTF_SMPTE_ST2084 &&
+		    (hdmi->connector.hdr_sink_metadata.hdmi_type1.eotf &
+		     BIT(HDMI_EOTF_SMPTE_ST2084)) && qp_state->hdr10plus_vsif &&
+		    qp_state->hdr10plus_sink_epoch == atomic_read(&hdmi->hdr10plus_sink_epoch) &&
+		    hdr10plus_vsif_pack_qp(qp_state->hdr10plus_vsif->data,
+					   qp_state->hdr10plus_vsif->length, words) &&
+		    ((words[2] & 0xff) >> 6) <= cap - 1)
+			eligible = true;
+	}
+
+	if (!eligible) {
+		if (READ_ONCE(hdmi->hdr10plus_active) && hdmi->curr_conn)
+			hdmi_config_vendor_specific_infoframe(hdmi, hdmi->curr_conn,
+							      &hdmi->previous_mode);
+		return;
+	}
+	if (READ_ONCE(hdmi->hdr10plus_active) &&
+	    !memcmp(hdmi->hdr10plus_words, words, sizeof(words)))
+		return;
+
+	hdmi_modb(hdmi, 0, PKTSCHED_VSI_TX_EN, PKTSCHED_PKT_EN);
+	for (i = 0; i < HDR10PLUS_VSIF_WORDS; ++i)
+		hdmi_writel(hdmi, words[i], PKT_VSI_CONTENTS0 + i * 4);
+	hdmi_modb(hdmi, 0, PKTSCHED_VSI_FIELDRATE, PKTSCHED_PKT_CONFIG1);
+	hdmi_modb(hdmi, PKTSCHED_VSI_TX_EN, PKTSCHED_VSI_TX_EN, PKTSCHED_PKT_EN);
+	memcpy(hdmi->hdr10plus_words, words, sizeof(words));
+	WRITE_ONCE(hdmi->hdr10plus_active, true);
+}
+
+/* Caller holds hdmi->mutex. Invalidate packets from a previous sink even
+ * when a subsequent sink advertises the same application version.
+ */
+static void dw_hdmi_qp_hdr10plus_sink_locked(struct dw_hdmi_qp *hdmi,
+					   unsigned int cap, bool unplugged)
+{
+	if (atomic_xchg(&hdmi->hdr10plus_sink_cap, cap) == cap && !unplugged)
+		return;
+	atomic_inc(&hdmi->hdr10plus_sink_epoch);
+	if (READ_ONCE(hdmi->hdr10plus_active) && !hdmi->disabled && hdmi->dclk_en) {
+		if (!unplugged && hdmi->curr_conn)
+			hdmi_config_vendor_specific_infoframe(hdmi, hdmi->curr_conn,
+							      &hdmi->previous_mode);
+		else
+			hdmi_modb(hdmi, 0, PKTSCHED_VSI_TX_EN, PKTSCHED_PKT_EN);
+	}
+	WRITE_ONCE(hdmi->hdr10plus_active, false);
+}
+
+static void dw_hdmi_qp_hdr10plus_sink(struct dw_hdmi_qp *hdmi, unsigned int cap)
+{
+	mutex_lock(&hdmi->mutex);
+	dw_hdmi_qp_hdr10plus_sink_locked(hdmi, cap, false);
+	mutex_unlock(&hdmi->mutex);
 }
 
 static void hdmi_config_CVTEM(struct dw_hdmi_qp *hdmi)
@@ -1776,6 +1885,174 @@ static void hdmi_config_CVTEM(struct dw_hdmi_qp *hdmi)
 		  PKTSCHED_PKT_EN);
 }
 
+#include "afr_vtem.h"
+#include "afr_link_format.h"
+
+/* Write VTEM only while the committed lifecycle owns signalling.
+ * Caller must serialize with existing bridge enable/disable and QMS packet
+ * paths; actual AVI VIC and validated live link/format are mandatory.
+ * This helper is intentionally not an activation or termination interface.
+ */
+static int __maybe_unused
+afr_qp_write_game_vtem(struct dw_hdmi_qp *hdmi,
+                       const struct afr_vrr_input *in,
+                       unsigned int avi_vic, bool stable)
+{
+	struct afr_qp_vtem packet;
+	unsigned int i;
+	int ret;
+
+	if (!hdmi || hdmi->disabled || !hdmi->dclk_en || hdmi->next_tfr)
+		return -EOPNOTSUPP;
+	ret = afr_qp_vtem_prepare_base(in, avi_vic, stable, &packet);
+	if (ret)
+		return ret;
+	for (i = 0; i < ARRAY_SIZE(packet.words); i++)
+		hdmi_writel(hdmi, packet.words[i],
+			    PKT_EMP_VTEM_CONTENTS0 + i * 4);
+	hdmi_modb(hdmi, PKTSCHED_EMP_VTEM_TX_EN, PKTSCHED_EMP_VTEM_TX_EN,
+		  PKTSCHED_PKT_EN);
+	return 0;
+}
+
+/* Called in the existing serialized bridge lifecycle. */
+static int afr_qp_refresh_game_vtem(struct dw_hdmi_qp *hdmi)
+{
+	const struct drm_display_mode *m = &hdmi->previous_mode;
+	struct afr_vrr_input in = {
+		.opt_in = hdmi->afr_game_armed,
+		.connected = hdmi->curr_conn &&
+			hdmi->curr_conn->status == connector_status_connected,
+		.hdmi_qp = true,
+		.edid_valid = hdmi->afr_min_hz && hdmi->afr_max_hz,
+		.sink_vrr = hdmi->afr_min_hz && hdmi->afr_max_hz,
+		.qms_active = !!hdmi->next_tfr,
+		.same_link = hdmi->sink_is_hdmi,
+		.same_format = hdmi_bus_fmt_color_depth(hdmi->hdmi_data.enc_out_bus_format) != 0,
+		.same_mode = true,
+		.progressive = !(m->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_3D_MASK)),
+		.single_output = true,
+		.sink_min_hz = hdmi->afr_min_hz,
+		.sink_max_hz = hdmi->afr_max_hz,
+		.width = m->hdisplay, .height = m->vdisplay,
+		.clock_khz = m->clock, .htotal = m->htotal, .vtotal = m->vtotal,
+		.vfp = m->vsync_start - m->vdisplay, .requested_hz = 60,
+	};
+	int ret;
+
+	ret = afr_qp_write_game_vtem(hdmi, &in, hdmi->afr_avi_vic, false);
+	WRITE_ONCE(hdmi->afr_active_bus_format,
+		   ret ? 0 : hdmi->hdmi_data.enc_out_bus_format);
+	smp_store_release(&hdmi->afr_game_active, !ret);
+	return ret;
+}
+
+void dw_hdmi_qp_afr_arm(struct dw_hdmi_qp *hdmi, bool enable,
+			unsigned int min_hz, unsigned int max_hz)
+{
+	if (!hdmi)
+		return;
+	mutex_lock(&hdmi->mutex);
+	/* Do not arm while the transmitter already owns QMS. */
+	if (enable && READ_ONCE(hdmi->next_tfr))
+		enable = false;
+	WRITE_ONCE(hdmi->afr_game_armed, enable);
+	hdmi->afr_min_hz = enable ? min_hz : 0;
+	hdmi->afr_max_hz = enable ? max_hz : 0;
+	mutex_unlock(&hdmi->mutex);
+}
+EXPORT_SYMBOL_GPL(dw_hdmi_qp_afr_arm);
+
+bool dw_hdmi_qp_afr_active(struct dw_hdmi_qp *hdmi)
+{
+	return hdmi && smp_load_acquire(&hdmi->afr_game_active) &&
+		!READ_ONCE(hdmi->disabled) && READ_ONCE(hdmi->dclk_en) &&
+		!READ_ONCE(hdmi->next_tfr) &&
+		READ_ONCE(hdmi->sink_is_hdmi) &&
+		afr_same_wire_format(READ_ONCE(hdmi->afr_active_bus_format),
+			       READ_ONCE(hdmi->hdmi_data.enc_out_bus_format)) &&
+		READ_ONCE(hdmi->afr_game_armed);
+}
+EXPORT_SYMBOL_GPL(dw_hdmi_qp_afr_active);
+
+bool dw_hdmi_qp_afr_link_matches(struct dw_hdmi_qp *hdmi, bool frl,
+			       unsigned int lanes, unsigned int rate)
+{
+	return dw_hdmi_qp_afr_active(hdmi) &&
+		READ_ONCE(hdmi->afr_active_frl) == frl &&
+		(!frl || (READ_ONCE(hdmi->afr_active_lanes) == lanes &&
+			  READ_ONCE(hdmi->afr_active_lane_rate) == rate));
+}
+EXPORT_SYMBOL_GPL(dw_hdmi_qp_afr_link_matches);
+
+/* Called under bridge mutex, never audio_mutex. A lost/retrained link
+ * cannot silently rearm: a new explicit conventional arm is required.
+ */
+static void afr_qp_revoke_game_vtem(struct dw_hdmi_qp *hdmi)
+{
+	bool active = READ_ONCE(hdmi->afr_game_active);
+
+	WRITE_ONCE(hdmi->afr_game_active, false);
+	WRITE_ONCE(hdmi->afr_game_armed, false);
+	if (active && hdmi->dclk_en && !hdmi->disabled)
+		hdmi_modb(hdmi, 0, PKTSCHED_EMP_VTEM_TX_EN, PKTSCHED_PKT_EN);
+	if (hdmi->afr_frl_waiting) {
+		hdmi->afr_frl_waiting = false;
+		complete_all(&hdmi->afr_frl_ready);
+	}
+}
+
+static void afr_qp_finish_frl_arm(struct dw_hdmi_qp *hdmi, u8 total_rate,
+				 bool start_ack)
+{
+	void *data = hdmi->plat_data->phy_data;
+	const struct dw_hdmi_link_config *cfg = hdmi->plat_data->get_link_cfg(data);
+	unsigned int fmt = hdmi->hdmi_data.enc_out_bus_format;
+	unsigned int lanes, rate;
+	u32 link;
+
+	mutex_lock(&hdmi->mutex);
+	if (!hdmi->afr_frl_waiting)
+		goto out;
+	if (!start_ack || !hdmi->afr_game_armed || !cfg || !cfg->frl_mode ||
+	    cfg->dsc_mode || hdmi->disabled || !hdmi->dclk_en ||
+	    hdmi->phy.ops->read_hpd(hdmi, hdmi->phy.data) != connector_status_connected)
+		goto reject;
+	link = hdmi_readl(hdmi, LINK_CONFIG0);
+	if (!(link & OPMODE_FRL))
+		goto reject;
+	lanes = link & OPMODE_FRL_4LANES ? 4 : 3;
+	rate = total_rate / lanes;
+	if (rate * lanes != total_rate ||
+	    !afr_frl_payload_fits(hdmi->previous_mode.clock,
+		hdmi_bus_fmt_color_depth(fmt), hdmi_bus_fmt_is_yuv422(fmt),
+		hdmi_bus_fmt_is_yuv420(fmt), lanes, rate))
+		goto reject;
+
+	WRITE_ONCE(hdmi->afr_active_frl, true);
+	WRITE_ONCE(hdmi->afr_active_lanes, lanes);
+	WRITE_ONCE(hdmi->afr_active_lane_rate, rate);
+	if (afr_qp_refresh_game_vtem(hdmi))
+		goto reject;
+	hdmi->afr_frl_waiting = false;
+	complete_all(&hdmi->afr_frl_ready);
+	dev_info(hdmi->dev, "AFR: Game VTEM programmed on trained FRL %ux%u\n",
+		 lanes, rate);
+	goto out;
+reject:
+	afr_qp_revoke_game_vtem(hdmi);
+out:
+	mutex_unlock(&hdmi->mutex);
+}
+
+/* Exclude QMS during the armed interval as well as active signalling. */
+bool dw_hdmi_qp_afr_owned(struct dw_hdmi_qp *hdmi)
+{
+	return hdmi && (READ_ONCE(hdmi->afr_game_armed) ||
+			READ_ONCE(hdmi->afr_game_active));
+}
+EXPORT_SYMBOL_GPL(dw_hdmi_qp_afr_owned);
+
 static void dw_hdmi_qp_config_vtem_class1(struct dw_hdmi_qp *hdmi, bool m_const, u8 next_tfr)
 {
 	struct drm_display_mode *mode = &hdmi->previous_mode;
@@ -1790,6 +2067,11 @@ static void dw_hdmi_qp_config_vtem_class1(struct dw_hdmi_qp *hdmi, bool m_const,
 	u16 base_refresh_l, base_refresh_h;
 	u32 val, i;
 
+	/* Preserve the committed Game packet across normal infoframe updates.
+	 * Existing QMS remains the fallback only when Game VRR is inactive.
+	 */
+	if (READ_ONCE(hdmi->afr_game_active) && !next_tfr)
+		return;
 	if (!next_tfr) {
 		hdmi_modb(hdmi, 0, PKTSCHED_EMP_VTEM_TX_EN, PKTSCHED_PKT_EN);
 		return;
@@ -1829,6 +2111,8 @@ static void dw_hdmi_qp_config_vtem(struct dw_hdmi_qp *hdmi)
 	if (hdmi->disabled || !hdmi->dclk_en)
 		return;
 
+	if (READ_ONCE(hdmi->afr_game_active) && !hdmi->next_tfr)
+		return;
 	if (!hdmi->next_tfr) {
 		hdmi_modb(hdmi, 0, PKTSCHED_EMP_VTEM_TX_EN, PKTSCHED_PKT_EN);
 		return;
@@ -2226,8 +2510,9 @@ static int dw_hdmi_qp_flt_lts4(struct dw_hdmi_qp *hdmi, u8 *rate)
 }
 
 /* training is passed, start poll sink check if sink want to change rate or exit frl mode */
-static int dw_hdmi_qp_flt_ltsp(struct dw_hdmi_qp *hdmi)
+static int dw_hdmi_qp_flt_ltsp(struct dw_hdmi_qp *hdmi, u8 rate)
 {
+	bool start_ack = false;
 	u8 val = 0;
 	int i = 4000;
 
@@ -2241,7 +2526,8 @@ static int dw_hdmi_qp_flt_ltsp(struct dw_hdmi_qp *hdmi)
 		/* source should poll update flag every 2ms or less */
 		usleep_range(400, 500);
 
-		drm_scdc_readb(hdmi->ddc, SCDC_UPDATE_0, &val);
+		if (drm_scdc_readb(hdmi->ddc, SCDC_UPDATE_0, &val))
+			continue;
 
 		if (!(val & SCDC_CONFIG_0))
 			continue;
@@ -2252,7 +2538,7 @@ static int dw_hdmi_qp_flt_ltsp(struct dw_hdmi_qp *hdmi)
 			if (val & BIT(4)) {
 				hdmi_modb(hdmi, 0, AVP_DATAPATH_VIDEO_SWDISABLE, GLOBAL_SWDISABLE);
 				/* clear flt_start */
-				drm_scdc_writeb(hdmi->ddc, SCDC_UPDATE_0, BIT(4));
+				start_ack = !drm_scdc_writeb(hdmi->ddc, SCDC_UPDATE_0, BIT(4));
 				hdmi_writel(hdmi, 2, PKTSCHED_PKT_CONTROL0);
 				hdmi_modb(hdmi, PKTSCHED_GCP_TX_EN, PKTSCHED_GCP_TX_EN,
 					  PKTSCHED_PKT_EN);
@@ -2291,6 +2577,8 @@ static int dw_hdmi_qp_flt_ltsp(struct dw_hdmi_qp *hdmi)
 		usleep_range(50, 60);
 	}
 
+	afr_qp_finish_frl_arm(hdmi, rate, start_ack);
+
 	i = 5;
 	/* flt success poll flt_update */
 	while (1) {
@@ -2301,7 +2589,13 @@ static int dw_hdmi_qp_flt_ltsp(struct dw_hdmi_qp *hdmi)
 
 		if (!i) {
 			i = 5;
-			drm_scdc_readb(hdmi->ddc, SCDC_UPDATE_0, &val);
+			if (drm_scdc_readb(hdmi->ddc, SCDC_UPDATE_0, &val))
+				val = 0;
+			if (val & BIT(5)) {
+				mutex_lock(&hdmi->mutex);
+				afr_qp_revoke_game_vtem(hdmi);
+				mutex_unlock(&hdmi->mutex);
+			}
 
 			mutex_lock(&hdmi->audio_mutex);
 			if (hdmi->dclk_en) {
@@ -2503,9 +2797,12 @@ static void dw_hdmi_qp_flt_work(struct work_struct *p_work)
 			state = dw_hdmi_qp_flt_lts4(hdmi, &frl_rate);
 			break;
 		case LTSP:
-			state = dw_hdmi_qp_flt_ltsp(hdmi);
+			state = dw_hdmi_qp_flt_ltsp(hdmi, frl_rate);
 			break;
 		case LTSL:
+			mutex_lock(&hdmi->mutex);
+			afr_qp_revoke_game_vtem(hdmi);
+			mutex_unlock(&hdmi->mutex);
 			state = dw_hdmi_qp_flt_ltsl(hdmi);
 			break;
 		default:
@@ -2515,6 +2812,9 @@ static void dw_hdmi_qp_flt_work(struct work_struct *p_work)
 		if (state <= 0)
 			break;
 	}
+	mutex_lock(&hdmi->mutex);
+	afr_qp_revoke_game_vtem(hdmi);
+	mutex_unlock(&hdmi->mutex);
 }
 
 static int dw_hdmi_qp_setup(struct dw_hdmi_qp *hdmi,
@@ -2723,6 +3023,9 @@ out:
 		extcon_set_state_sync(hdmi->extcon, EXTCON_DISP_HDMI, true);
 		handle_plugged_change(hdmi, true);
 	} else {
+		mutex_lock(&hdmi->mutex);
+		dw_hdmi_qp_hdr10plus_sink_locked(hdmi, 0, true);
+		mutex_unlock(&hdmi->mutex);
 		if (!hdmi->next_bridge) {
 			drm_connector_update_edid_property(&hdmi->connector, NULL);
 			list_for_each_entry(mode, &hdmi->connector.modes, head)
@@ -2797,6 +3100,11 @@ static int dw_hdmi_connector_get_modes(struct drm_connector *connector)
 	void *data = hdmi->plat_data->phy_data;
 	struct drm_property_blob *edid_blob_ptr = connector->edid_blob_ptr;
 	int i, ret = 0;
+
+	if (hdmi->force_kernel_output || hdmi->panel || hdmi->fixed_mode ||
+	    hdmi->next_bridge || !hdmi->ddc ||
+	    hdmi->plat_data->split_mode || hdmi->plat_data->dual_connector_split)
+		dw_hdmi_qp_hdr10plus_sink(hdmi, 0);
 
 	if (hdmi->force_kernel_output) {
 		mode = hdmi->plat_data->get_force_timing(data);
@@ -2874,6 +3182,13 @@ static int dw_hdmi_connector_get_modes(struct drm_connector *connector)
 			hdmi->plat_data->get_edid_hdmi21_info(data, edid);
 		memcpy(hdmi->vendor_info, &raw_edid[8], VENDOR_INFO_LEN);
 		ret = drm_edid_connector_update(connector, drm_edid);
+		if (!hdmi->plat_data->split_mode && !hdmi->plat_data->dual_connector_split &&
+		    hdmi->support_hdmi && connector->edid_blob_ptr)
+			dw_hdmi_qp_hdr10plus_sink(hdmi,
+				hdr10plus_edid_cap(connector->edid_blob_ptr->data,
+						   connector->edid_blob_ptr->length));
+		else
+			dw_hdmi_qp_hdr10plus_sink(hdmi, 0);
 		if (hdmi->plat_data->get_dovi_data)
 			hdmi->plat_data->get_dovi_data(data, edid, connector);
 		if (hdmi->plat_data->get_colorimetry)
@@ -2910,6 +3225,7 @@ static int dw_hdmi_connector_get_modes(struct drm_connector *connector)
 		kfree(edid);
 		kfree(drm_edid);
 	} else {
+		dw_hdmi_qp_hdr10plus_sink(hdmi, 0);
 		hdmi->support_hdmi = true;
 		hdmi->sink_is_hdmi = true;
 		hdmi->sink_has_audio = true;
@@ -2999,6 +3315,10 @@ void dw_hdmi_qp_handle_hpd(struct dw_hdmi_qp *hdmi, bool enable)
 	bool is_hdmi14 = false;
 
 	mutex_lock(&hdmi->mutex);
+	if (!enable)
+		dw_hdmi_qp_hdr10plus_sink_locked(hdmi, 0, true);
+	if (!enable && dw_hdmi_qp_afr_owned(hdmi))
+		afr_qp_revoke_game_vtem(hdmi);
 	/* hdmi2.1 don't support keep vop output in current version */
 	if (hdmi->hdmi_data.video_mode.mtmdsclock > 600000000)
 		goto out;
@@ -3051,6 +3371,10 @@ void dw_hdmi_qp_set_qms(struct dw_hdmi_qp *hdmi, u8 next_tfr, u8 m_const)
 	if (!hdmi)
 		return;
 
+	if (dw_hdmi_qp_afr_owned(hdmi) && next_tfr) {
+		dev_warn(hdmi->dev, "AFR: refusing QMS while Game VRR owns VTEM\n");
+		return;
+	}
 	hdmi->next_tfr = next_tfr;
 	hdmi->m_const = m_const;
 
@@ -3064,6 +3388,47 @@ u8 dw_hdmi_qp_get_next_tfr(struct dw_hdmi_qp *hdmi)
 }
 EXPORT_SYMBOL_GPL(dw_hdmi_qp_get_next_tfr);
 
+static void dw_hdmi_qp_connector_destroy_state(struct drm_connector *connector,
+						struct drm_connector_state *state)
+{
+	struct dw_hdmi_qp_connector_state *qp_state = to_qp_connector_state(state);
+
+	drm_property_blob_put(qp_state->hdr10plus_vsif);
+	__drm_atomic_helper_connector_destroy_state(state);
+	kfree(qp_state);
+}
+
+static void dw_hdmi_qp_connector_reset(struct drm_connector *connector)
+{
+	struct dw_hdmi_qp_connector_state *state;
+
+	if (connector->state)
+		dw_hdmi_qp_connector_destroy_state(connector, connector->state);
+	connector->state = NULL;
+	state = kzalloc(sizeof(*state), GFP_KERNEL);
+	if (state)
+		__drm_atomic_helper_connector_reset(connector, &state->base);
+}
+
+static struct drm_connector_state *
+dw_hdmi_qp_connector_duplicate_state(struct drm_connector *connector)
+{
+	struct dw_hdmi_qp_connector_state *old, *state;
+
+	if (WARN_ON(!connector->state))
+		return NULL;
+	old = to_qp_connector_state(connector->state);
+	state = kzalloc(sizeof(*state), GFP_KERNEL);
+	if (!state)
+		return NULL;
+	__drm_atomic_helper_connector_duplicate_state(connector, &state->base);
+	state->hdr10plus_vsif = old->hdr10plus_vsif;
+	if (state->hdr10plus_vsif)
+		drm_property_blob_get(state->hdr10plus_vsif);
+	state->hdr10plus_sink_epoch = old->hdr10plus_sink_epoch;
+	return &state->base;
+}
+
 static int
 dw_hdmi_atomic_connector_set_property(struct drm_connector *connector,
 				      struct drm_connector_state *state,
@@ -3073,6 +3438,29 @@ dw_hdmi_atomic_connector_set_property(struct drm_connector *connector,
 	struct dw_hdmi_qp *hdmi =
 		container_of(connector, struct dw_hdmi_qp, connector);
 	const struct dw_hdmi_property_ops *ops = hdmi->plat_data->property_ops;
+
+	if (property == hdmi->hdr10plus_vsif_property) {
+		struct drm_property_blob *blob = NULL;
+		struct dw_hdmi_qp_connector_state *qp_state;
+		u32 words[HDR10PLUS_VSIF_WORDS];
+
+		if (!state || val > U32_MAX)
+			return -EINVAL;
+		if (val) {
+			blob = drm_property_lookup_blob(connector->dev, val);
+			if (!blob)
+				return -EINVAL;
+			if (!hdr10plus_vsif_pack_qp(blob->data, blob->length, words)) {
+				drm_property_blob_put(blob);
+				return -EINVAL;
+			}
+		}
+		qp_state = to_qp_connector_state(state);
+		drm_property_replace_blob(&qp_state->hdr10plus_vsif, blob);
+		drm_property_blob_put(blob);
+		qp_state->hdr10plus_sink_epoch = atomic_read(&hdmi->hdr10plus_sink_epoch);
+		return 0;
+	}
 
 	if (ops && ops->set_property)
 		return ops->set_property(connector, state, property,
@@ -3090,6 +3478,16 @@ dw_hdmi_atomic_connector_get_property(struct drm_connector *connector,
 	struct dw_hdmi_qp *hdmi =
 		container_of(connector, struct dw_hdmi_qp, connector);
 	const struct dw_hdmi_property_ops *ops = hdmi->plat_data->property_ops;
+
+	if (property == hdmi->hdr10plus_vsif_property) {
+		const struct dw_hdmi_qp_connector_state *qp_state;
+
+		if (!state)
+			return -EINVAL;
+		qp_state = to_qp_connector_state(state);
+		*val = qp_state->hdr10plus_vsif ? qp_state->hdr10plus_vsif->base.id : 0;
+		return 0;
+	}
 
 	if (ops && ops->get_property)
 		return ops->get_property(connector, state, property,
@@ -3233,6 +3631,11 @@ static void dw_hdmi_destroy_properties(struct dw_hdmi_qp *hdmi)
 {
 	const struct dw_hdmi_property_ops *ops =
 				hdmi->plat_data->property_ops;
+
+	if (hdmi->hdr10plus_vsif_property) {
+		drm_property_destroy(hdmi->connector.dev, hdmi->hdr10plus_vsif_property);
+		hdmi->hdr10plus_vsif_property = NULL;
+	}
 
 	if (ops && ops->destroy_properties)
 		return ops->destroy_properties(&hdmi->connector,
@@ -3448,6 +3851,33 @@ static int dw_hdmi_connector_atomic_check(struct drm_connector *connector,
 	if (hdmi->plat_data->get_vp_id)
 		hdmi->vp_id = hdmi->plat_data->get_vp_id(crtc_state);
 
+	/*
+	 * The vendor HDCP API may submit Content Protection independently of
+	 * the compositor. Give a real new authentication request priority over
+	 * the private clear-content cadence. This is a conventional modeset,
+	 * never a seamless transition; the existing commit/HDCP paths still
+	 * own link programming and authentication.
+	 *
+	 * Connector checks run before affected planes and encoder fixup.
+	 * Do not change hardware or publish protection from atomic_check.
+	 */
+	if (old_crtc == crtc &&
+	    old_state->content_protection == DRM_MODE_CONTENT_PROTECTION_UNDESIRED &&
+	    new_state->content_protection == DRM_MODE_CONTENT_PROTECTION_DESIRED &&
+	    dw_hdmi_qp_afr_owned(hdmi)) {
+		const struct drm_crtc_state *old =
+			drm_atomic_get_old_crtc_state(state, crtc);
+
+		if (old && old->active && old->vrr_enabled && crtc_state->active &&
+		    old->connector_mask == drm_connector_mask(connector) &&
+		    crtc_state->connector_mask == old->connector_mask) {
+			if (!state->allow_modeset)
+				return -EINVAL;
+			crtc_state->vrr_enabled = false;
+			crtc_state->mode_changed = true;
+		}
+	}
+
 	drm_mode_copy(&mode, &crtc_state->mode);
 	/*
 	 * If HDMI is enabled in uboot, it's need to record
@@ -3569,7 +3999,18 @@ static void dw_hdmi_connector_atomic_commit(struct drm_connector *connector,
 		if (hdmi->hdmi_changed_status & HDMI_VSIF_CHANGED)
 			hdmi_config_vendor_specific_infoframe(hdmi, hdmi->curr_conn,
 							      &hdmi->previous_mode);
-		dw_hdmi_qp_config_vtem_class1(hdmi, hdmi->m_const, hdmi->next_tfr);
+		mutex_lock(&hdmi->mutex);
+		if (!hdmi->disabled && hdmi->dclk_en) {
+			const struct drm_connector_state *conn =
+				drm_atomic_get_new_connector_state(state, connector);
+			const struct drm_crtc_state *crtc_state = conn && conn->crtc ?
+				drm_atomic_get_new_crtc_state(state, conn->crtc) : NULL;
+
+			dw_hdmi_qp_commit_hdr10plus(hdmi, conn,
+					!crtc_state || crtc_state->vrr_enabled);
+			dw_hdmi_qp_config_vtem_class1(hdmi, hdmi->m_const, hdmi->next_tfr);
+		}
+		mutex_unlock(&hdmi->mutex);
 	}
 }
 
@@ -3648,10 +4089,10 @@ static const struct drm_connector_funcs dw_hdmi_connector_funcs = {
 	.detect = dw_hdmi_connector_detect,
 	.destroy = drm_connector_cleanup,
 	.force = dw_hdmi_connector_force,
-	.reset = drm_atomic_helper_connector_reset,
+	.reset = dw_hdmi_qp_connector_reset,
 	.set_property = dw_hdmi_connector_set_property,
-	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
-	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+	.atomic_duplicate_state = dw_hdmi_qp_connector_duplicate_state,
+	.atomic_destroy_state = dw_hdmi_qp_connector_destroy_state,
 	.atomic_set_property = dw_hdmi_atomic_connector_set_property,
 	.atomic_get_property = dw_hdmi_atomic_connector_get_property,
 };
@@ -3701,6 +4142,14 @@ static int dw_hdmi_qp_bridge_attach(struct drm_bridge *bridge,
 
 	drm_connector_attach_encoder(connector, encoder);
 	dw_hdmi_attach_properties(hdmi);
+	if (!hdmi->plat_data->split_mode && !hdmi->plat_data->dual_connector_split) {
+		hdmi->hdr10plus_vsif_property = drm_property_create(
+			connector->dev, DRM_MODE_PROP_BLOB | DRM_MODE_PROP_ATOMIC,
+			"HDR10PLUS_VSIF", 0);
+		if (hdmi->hdr10plus_vsif_property)
+			drm_object_attach_property(&connector->base,
+						   hdmi->hdr10plus_vsif_property, 0);
+	}
 
 	return 0;
 }
@@ -3786,6 +4235,13 @@ static void dw_hdmi_qp_bridge_atomic_disable(struct drm_bridge *bridge,
 		hdmi->plat_data->crtc_pre_disable(data, bridge->encoder->crtc);
 	mutex_lock(&hdmi->mutex);
 
+	/* Full link teardown, not seamless termination. */
+	if (READ_ONCE(hdmi->hdr10plus_active))
+		hdmi_modb(hdmi, 0, PKTSCHED_VSI_TX_EN, PKTSCHED_PKT_EN);
+	WRITE_ONCE(hdmi->hdr10plus_active, false);
+	afr_qp_revoke_game_vtem(hdmi);
+	hdmi->afr_avi_vic = 0;
+
 	if (hdmi->dclk_en) {
 		mutex_lock(&hdmi->audio_mutex);
 		if (hdmi->plat_data->dclk_set)
@@ -3843,7 +4299,11 @@ static void dw_hdmi_qp_bridge_atomic_enable(struct drm_bridge *bridge,
 	mutex_lock(&hdmi->mutex);
 	hdmi->curr_conn = connector;
 
-	dw_hdmi_qp_setup(hdmi, hdmi->curr_conn, &hdmi->previous_mode);
+	WRITE_ONCE(hdmi->afr_game_active, false);
+	WRITE_ONCE(hdmi->afr_active_frl, false);
+	hdmi->afr_avi_vic = 0;
+	if (dw_hdmi_qp_setup(hdmi, hdmi->curr_conn, &hdmi->previous_mode))
+		hdmi->afr_game_armed = false;
 
 	if (link_cfg && !link_cfg->frl_mode) {
 		hdmi_writel(hdmi, 2, PKTSCHED_PKT_CONTROL0);
@@ -3861,8 +4321,50 @@ static void dw_hdmi_qp_bridge_atomic_enable(struct drm_bridge *bridge,
 		mutex_unlock(&hdmi->audio_mutex);
 	}
 
-	if (link_cfg && link_cfg->frl_mode)
+	/* TMDS is synchronous; FRL additionally requires trained link and
+	 * FLT_START acknowledgement before the first VOP cadence witness.
+	 */
+	mutex_lock(&hdmi->mutex);
+	if (!hdmi->disabled && hdmi->dclk_en && connector) {
+		const struct drm_connector_state *conn =
+			drm_atomic_get_new_connector_state(state, connector);
+		const struct drm_crtc_state *crtc_state = conn && conn->crtc ?
+			drm_atomic_get_new_crtc_state(state, conn->crtc) : NULL;
+
+		dw_hdmi_qp_commit_hdr10plus(hdmi, conn,
+					!crtc_state || crtc_state->vrr_enabled);
+	}
+	if (hdmi->afr_game_armed && link_cfg && !link_cfg->frl_mode) {
+		if (afr_qp_refresh_game_vtem(hdmi))
+			dev_err(hdmi->dev, "AFR: Game VTEM activation refused\n");
+		else if (afr_timing_rate_key(hdmi->previous_mode.clock,
+				hdmi->previous_mode.htotal,hdmi->previous_mode.vtotal)==afr_rate_key(60,1))
+			dev_info(hdmi->dev,"AFR: Game VTEM programmed at base60 format=%x\n",
+				hdmi->afr_active_bus_format);
+		else
+			dev_info(hdmi->dev,"AFR: Game VTEM programmed at physical base format=%x\n",
+				hdmi->afr_active_bus_format);
+	} else if (hdmi->afr_game_armed && link_cfg && link_cfg->frl_mode) {
+		reinit_completion(&hdmi->afr_frl_ready);
+		hdmi->afr_frl_waiting = true;
+	}
+	mutex_unlock(&hdmi->mutex);
+	if (link_cfg && link_cfg->frl_mode) {
+		bool wait = READ_ONCE(hdmi->afr_frl_waiting);
+
 		queue_work(hdmi->workqueue, &hdmi->flt_work);
+		/* No mutex held: existing training worker owns the result.
+		 * LTS2/LTS3/LTSP are bounded; do not wait indefinitely for
+		 * a compliance sink or repeated training.
+		 */
+		if (wait && !wait_for_completion_timeout(&hdmi->afr_frl_ready,
+							msecs_to_jiffies(5000))) {
+			mutex_lock(&hdmi->mutex);
+			if (hdmi->afr_frl_waiting)
+				afr_qp_revoke_game_vtem(hdmi);
+			mutex_unlock(&hdmi->mutex);
+		}
+	}
 
 	dw_hdmi_qp_init_audio_infoframe(hdmi);
 	dw_hdmi_qp_audio_enable(hdmi);
@@ -4756,6 +5258,7 @@ static struct dw_hdmi_qp *dw_hdmi_qp_probe(struct platform_device *pdev,
 	}
 
 	init_completion(&hdmi->flt_cmp);
+	init_completion(&hdmi->afr_frl_ready);
 	init_completion(&hdmi->earc_cmp);
 
 	if (of_property_read_bool(np, "scramble-low-rates"))
@@ -4981,6 +5484,8 @@ void dw_hdmi_qp_suspend(struct device *dev, struct dw_hdmi_qp *hdmi)
 	}
 
 	mutex_lock(&hdmi->mutex);
+	if (dw_hdmi_qp_afr_owned(hdmi))
+		afr_qp_revoke_game_vtem(hdmi);
 
 	/*
 	 * When system shutdown, hdmi should be disabled.

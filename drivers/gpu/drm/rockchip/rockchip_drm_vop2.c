@@ -580,7 +580,42 @@ struct vop2_wb_connector_state {
 	uint8_t vp_id;
 };
 
+
+#include "afr_cadence.h"
+#include "afr_link_format.h"
+#include "afr_witness.h"
+#include "afr_frame_boundary.h"
+#include "afr_boundary_wire.h"
+#include "afr_readback_boundary.h"
+
 struct vop2_video_port {
+	bool afr_timing_fault;
+	bool afr_imd_owned;
+	bool afr_vblank_ref;
+	u32 afr_generation;
+	struct drm_property *afr_witness_prop;
+	struct drm_property *afr_media_rate_prop;
+	struct drm_property *afr_witness_v2_prop;
+	struct drm_property *afr_boundary_v2_prop;
+	struct drm_property *afr_estimate_v2_prop;
+	struct drm_property *afr_media_rate_v2_prop;
+	struct drm_property *afr_rate_v3_prop, *afr_witness_v3_prop;
+	struct drm_property *afr_boundary_v3_prop, *afr_estimate_v3_prop;
+	struct drm_property *afr_rate_caps_prop;
+	struct drm_property *afr_initial_arm_prop;
+	struct afr_media_plan afr_media_plan;
+	unsigned int afr_media_phase;
+	unsigned int afr_media_trace_count;
+	struct {
+		u64 ns;
+		u32 total, phase, good, cached, immediate;
+	} afr_media_trace[20];
+	struct drm_property *afr_boundary_prop;
+	struct drm_property *afr_estimate_prop;
+	struct afr_frame_boundary afr_boundary;
+	struct afr_readback_boundary afr_rb;
+	u64 afr_cadence_seq;
+	struct afr_cadence afr_cadence;
 	struct rockchip_crtc rockchip_crtc;
 	struct rockchip_mcu_timing mcu_timing;
 	struct vop2 *vop2;
@@ -5902,6 +5937,242 @@ static void vop2_crtc_disable_irqs(struct drm_crtc *crtc)
 	VOP_INTR_SET_TYPE(vop2, intr, enable, irqs, 0);
 }
 
+static void afr_media_stage_locked(struct vop2_video_port *vp)
+{
+	struct vop2 *vop2 = vp->vop2;
+	unsigned int lines = afr_media_next_total(&vp->afr_media_plan,
+						  &vp->afr_media_phase);
+
+	if (!lines) {
+		WRITE_ONCE(vp->afr_timing_fault, true);
+		return;
+	}
+	/* The process-context AFR live guard rejects any attached
+	 * sub-device with a VFP callback for this fractional tag.
+	 * DSC is excluded by atomic eligibility. Reuse only the
+	 * VOP2 timing register operation, never the sleeping registry.
+	 */
+	/* Cached VTotal can advance while the hardware total is unchanged
+	 * if the immediate-update bit is clear. Use the immediate-enable
+	 * then total sequence on every fractional write. Do not
+	 * assume the bit persists across a frame or cfg_done.
+	 */
+	VOP_MODULE_SET(vop2, vp, sw_dsp_vtotal_imd, 1);
+	VOP_MODULE_SET(vop2, vp, dsp_vtotal, lines);
+}
+
+static void afr_media_stop_before_integer(struct vop2_video_port *vp)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&vp->vop2->irq_lock, flags);
+	/* The next arm advances the generation exactly once. */
+	afr_cadence_reset(&vp->afr_cadence);
+	afr_boundary_reset(&vp->afr_boundary);
+	afr_rb_reset(&vp->afr_rb);
+	vp->afr_cadence_seq = 0;
+	vp->afr_media_phase = 0;
+	spin_unlock_irqrestore(&vp->vop2->irq_lock, flags);
+}
+
+static void afr_cadence_arm_port_internal(struct vop2_video_port *vp, unsigned int hz, u64 key,
+					 bool refresh, u64 previous_seq, u64 stage_end,
+                                         const struct afr_media_plan *plan)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&vp->vop2->irq_lock, flags);
+	vp->afr_generation++;
+	vp->afr_media_phase = 0;
+	vp->afr_media_trace_count = 0;
+	afr_boundary_reset(&vp->afr_boundary);
+	afr_rb_reset(&vp->afr_rb);
+	vp->afr_cadence_seq = 0;
+	if (hz || key) {
+		u64 now = ktime_get_ns();
+
+		if (!key) key=afr_rate_key(afr_rate_numerator(hz),afr_rate_denominator(hz));
+		if (afr_cadence_start_key(&vp->afr_cadence, key, hz, now, plan))
+            WRITE_ONCE(vp->afr_timing_fault, true);
+		if (!refresh && !vp->afr_cadence.staged)
+			afr_boundary_start_key(&vp->afr_boundary, key, hz, now);
+		if (vp->afr_cadence.staged) {
+			if (!plan ||
+                READ_ONCE(vp->afr_timing_fault))
+                WRITE_ONCE(vp->afr_timing_fault, true);
+            else {
+                vp->afr_media_plan = *plan;
+				afr_media_stage_locked(vp);
+				stage_end = ktime_get_ns();
+			}
+		}
+		if (refresh && !READ_ONCE(vp->afr_timing_fault))
+			afr_rb_start_key(&vp->afr_rb, vp->afr_generation, key, hz,
+				     stage_end, previous_seq, plan);
+	}
+	else
+		afr_cadence_reset(&vp->afr_cadence);
+	spin_unlock_irqrestore(&vp->vop2->irq_lock, flags);
+}
+
+static void afr_cadence_arm_port(struct vop2_video_port *vp, unsigned int hz)
+{
+	afr_cadence_arm_port_internal(vp, hz, 0, false, 0, 0, NULL);
+}
+
+static int afr_cadence_port_status(struct vop2_video_port *vp, u64 key)
+{
+	unsigned long flags;
+	enum afr_cadence_status status;
+
+	spin_lock_irqsave(&vp->vop2->irq_lock, flags);
+	status = afr_cadence_read(&vp->afr_cadence, ktime_get_ns());
+	if (status == AFR_CADENCE_CONFIRMED && vp->afr_cadence.rate_key != key)
+		status = AFR_CADENCE_PENDING;
+	spin_unlock_irqrestore(&vp->vop2->irq_lock, flags);
+	if (READ_ONCE(vp->afr_timing_fault) || status == AFR_CADENCE_FAILED)
+		return -EIO;
+	return status == AFR_CADENCE_CONFIRMED ? 0 : -EAGAIN;
+}
+
+/* DRM vblank locking is independent of the VOP irq_lock. Never hold
+ * irq_lock around the DRM core's delivery/count/time operations. */
+struct afr_vblank_sample {
+	u64 ns, seq;
+	u32 generation;
+};
+
+static struct afr_vblank_sample afr_deliver_vblank(struct vop2_video_port *vp,
+						  struct drm_crtc *crtc)
+{
+	unsigned long flags;
+	u32 generation;
+	u64 before_count, seq;
+	ktime_t ts;
+	bool delivered;
+	struct afr_vblank_sample sample = {0};
+
+	if (!READ_ONCE(vp->afr_imd_owned)) {
+		drm_crtc_handle_vblank(crtc);
+		return sample;
+	}
+	generation = READ_ONCE(vp->afr_generation);
+	before_count = drm_crtc_vblank_count(crtc);
+	delivered = drm_crtc_handle_vblank(crtc);
+	seq = drm_crtc_vblank_count_and_time(crtc, &ts);
+	spin_lock_irqsave(&vp->vop2->irq_lock, flags);
+	sample.generation = generation;
+	if (generation == vp->afr_generation && delivered &&
+	    seq == before_count + 1 && ktime_to_ns(ts) > 0) {
+		sample.ns = ktime_to_ns(ts);
+		sample.seq = seq;
+	}
+	if (generation == vp->afr_generation && vp->afr_rb.state == AFR_RB_WAIT) {
+		if (!delivered || seq != before_count + 1 || ktime_to_ns(ts) <= 0)
+			afr_rb_gap(&vp->afr_rb);
+		else
+			afr_rb_sample(&vp->afr_rb, generation, seq, ktime_to_ns(ts),
+				      VOP_MODULE_GET(vp->vop2, vp, dsp_vtotal));
+	}
+	if (generation == vp->afr_generation &&
+	    vp->afr_boundary.rate_key && !vp->afr_boundary.valid) {
+		if (!delivered || seq != before_count + 1 || ktime_to_ns(ts) <= 0)
+			afr_boundary_gap(&vp->afr_boundary);
+		else
+			afr_boundary_sample(&vp->afr_boundary, seq, ktime_to_ns(ts));
+	}
+	spin_unlock_irqrestore(&vp->vop2->irq_lock, flags);
+	return sample;
+}
+
+static void afr_boundary_skipped(struct vop2_video_port *vp)
+{
+	unsigned long flags;
+
+	if (!READ_ONCE(vp->afr_imd_owned))
+		return;
+	spin_lock_irqsave(&vp->vop2->irq_lock, flags);
+	if (!vp->afr_boundary.valid)
+		afr_boundary_gap(&vp->afr_boundary);
+	if (vp->afr_rb.state == AFR_RB_WAIT)
+		afr_rb_gap(&vp->afr_rb);
+	spin_unlock_irqrestore(&vp->vop2->irq_lock, flags);
+}
+
+static void afr_cadence_frame_port(struct vop2_video_port *vp,
+				   const struct afr_vblank_sample *sample)
+{
+	unsigned long flags;
+	enum afr_cadence_status before, after;
+	unsigned int total, count = 0, i;
+	u64 now;
+	typeof(vp->afr_media_trace) trace;
+
+	if (!READ_ONCE(vp->afr_imd_owned))
+		return;
+	spin_lock_irqsave(&vp->vop2->irq_lock, flags);
+	before = vp->afr_cadence.status;
+	if (before == AFR_CADENCE_CONFIRMED &&
+	    vp->afr_cadence.staged &&
+	    !READ_ONCE(vp->afr_timing_fault))
+		afr_media_stage_locked(vp);
+	if (before != AFR_CADENCE_PENDING) {
+		spin_unlock_irqrestore(&vp->vop2->irq_lock, flags);
+		return;
+	}
+	now = ktime_get_ns();
+	total = VOP_MODULE_GET(vp->vop2, vp, dsp_vtotal);
+	if (!vp->afr_cadence.staged) {
+		afr_cadence_frame(&vp->afr_cadence, now, total);
+	} else if (afr_cadence_read(&vp->afr_cadence, now) == AFR_CADENCE_FAILED) {
+		/* Real monotonic deadline, never extended by an older sample. */
+		vp->afr_cadence.status = AFR_CADENCE_FAILED;
+	} else if (!sample->ns || sample->generation != vp->afr_generation ||
+		   sample->ns > now ||
+		   sample->ns < vp->afr_cadence.submitted_ns ||
+		   (vp->afr_cadence_seq && sample->seq != vp->afr_cadence_seq + 1)) {
+		/* A gap cannot count toward eight consecutive intervals.
+		 * Keep the original deadline and advance the write phase below. */
+		afr_cadence_clear_window(&vp->afr_cadence);
+		vp->afr_cadence_seq = 0;
+	} else {
+		now = sample->ns;
+		vp->afr_cadence_seq = sample->seq;
+		afr_cadence_frame(&vp->afr_cadence, now, total);
+	}
+	if (vp->afr_cadence.staged &&
+	    vp->afr_media_trace_count < ARRAY_SIZE(vp->afr_media_trace)) {
+		i = vp->afr_media_trace_count++;
+		vp->afr_media_trace[i].ns = now;
+		vp->afr_media_trace[i].total = total;
+		vp->afr_media_trace[i].phase = vp->afr_media_phase;
+		vp->afr_media_trace[i].good = vp->afr_cadence.good;
+		vp->afr_media_trace[i].cached = vop2_read_reg_bak(vp->vop2, 0, &vp->regs->dsp_vtotal);
+		vp->afr_media_trace[i].immediate = VOP_MODULE_GET(vp->vop2, vp, sw_dsp_vtotal_imd);
+	}
+	after = vp->afr_cadence.status;
+	if (vp->afr_cadence.staged &&
+	    after != AFR_CADENCE_FAILED &&
+	    !READ_ONCE(vp->afr_timing_fault))
+		afr_media_stage_locked(vp);
+	if (after == AFR_CADENCE_FAILED) {
+		WRITE_ONCE(vp->afr_timing_fault, true);
+		if (vp->afr_cadence.staged) {
+			count = vp->afr_media_trace_count;
+			memcpy(trace, vp->afr_media_trace, sizeof(trace));
+		}
+	}
+	spin_unlock_irqrestore(&vp->vop2->irq_lock, flags);
+	for (i = 0; i < count; i++)
+		DRM_DEV_INFO(vp->vop2->dev,
+			"AFR_FRAC_TRACE i=%u dt_ns=%llu total=%u phase=%u good=%u cached=%u imd=%u\n",
+			i, (unsigned long long)(i ? trace[i].ns - trace[i-1].ns : 0),
+			trace[i].total, trace[i].phase, trace[i].good,
+			trace[i].cached, trace[i].immediate);
+	if (before == AFR_CADENCE_PENDING && after == AFR_CADENCE_CONFIRMED)
+		DRM_DEV_INFO(vp->vop2->dev, "AFR: vp%d frame cadence confirmed\n", vp->id);
+}
+
 static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
 				     struct drm_atomic_state *state)
 {
@@ -5916,6 +6187,12 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
 	bool dual_channel = !!(vcstate->output_flags & ROCKCHIP_OUTPUT_DUAL_CHANNEL_LEFT_RIGHT_MODE);
 	int ret;
 
+	if (READ_ONCE(vp->afr_imd_owned))
+		afr_cadence_arm_port(vp, 0);
+	if (vp->afr_vblank_ref) {
+		vp->afr_vblank_ref = false;
+		drm_crtc_vblank_put(crtc);
+	}
 	WARN_ON(vp->event);
 
 	if (crtc->state->self_refresh_active) {
@@ -10908,6 +11185,14 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_sta
 	if (vcstate->max_refresh_rate && vcstate->min_refresh_rate &&
 	    !output_if_is_hdmi(vcstate->output_if))
 		VOP_MODULE_SET(vop2, vp, sw_dsp_vtotal_imd, 1);
+	else if (vop2->version == VOP_VERSION_RK3588 &&
+		 (vcstate->afr_game_vrr || READ_ONCE(vp->afr_imd_owned) ||
+		  (old_cstate && to_rockchip_crtc_state(old_cstate)->afr_game_vrr))) {
+		VOP_MODULE_SET(vop2, vp, sw_dsp_vtotal_imd, 0);
+		WRITE_ONCE(vp->afr_timing_fault, false);
+		WRITE_ONCE(vp->afr_imd_owned, vcstate->afr_game_vrr);
+		afr_cadence_arm_port(vp, 0);
+	}
 
 	snprintf(clk_name, sizeof(clk_name), "dclk_out%d", vp->id);
 	dclk_out = vop2_clk_get(vop2, clk_name);
@@ -11015,6 +11300,14 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_sta
 	}
 
 	drm_crtc_vblank_on(crtc);
+	if (vcstate->afr_game_vrr) {
+		if (drm_crtc_vblank_get(crtc)) {
+			WRITE_ONCE(vp->afr_timing_fault, true);
+			DRM_ERROR("AFR: cannot retain frame-start IRQ; recovery required\n");
+		} else {
+			vp->afr_vblank_ref = true;
+		}
+	}
 	/*
 	 * restore the lut table.
 	 */
@@ -11179,6 +11472,66 @@ static bool vop2_dovi_mode_changed(struct drm_crtc *crtc,
 	return mode_changed;
 }
 
+/* Private AFR uses the exact V3 rate identity independently of the
+ * conventional integer refresh property. */
+static u64 afr_vop2_base_key(const struct drm_display_mode *m)
+{
+    return afr_physical_base_key(m->crtc_hdisplay,m->crtc_vdisplay,
+        m->crtc_clock,m->crtc_htotal,m->crtc_vtotal,
+        m->crtc_vsync_start-m->crtc_vdisplay);
+}
+static u64 afr_vop2_requested_key(const struct rockchip_crtc_state *s)
+{
+    return s->afr_requested_rate ?: afr_rate_key(
+        afr_rate_numerator(s->request_refresh_rate),
+        afr_rate_denominator(s->request_refresh_rate));
+}
+static int afr_vop2_plan(struct vop2_video_port *vp,
+        const struct rockchip_crtc_state *s,const struct drm_display_mode *m,
+        struct afr_media_plan *plan)
+{
+    if (!s->afr_requested_rate || !afr_vop2_base_key(m)) return -EINVAL;
+    return afr_media_plan_key(s->afr_requested_rate,
+        m->crtc_clock,m->crtc_htotal,m->crtc_vtotal,
+        vp->regs->dsp_vtotal.mask,s->min_refresh_rate,s->max_refresh_rate,
+        afr_key_denominator(s->afr_requested_rate)>1 ?
+            AFR_MEDIA_FRACTIONAL_FLOOR_CANDIDATE : AFR_MEDIA_STRICT_FRAME_RANGE,
+        plan);
+}
+
+/*
+ * The QP connector check can request conventional retirement of AFR when
+ * a separate DRM client requests authentication. Permit the full modeset
+ * directly from the current cadence only for this actual connector state
+ * transition; ordinary live retirement keeps its base-cadence guard.
+ */
+static bool afr_vop2_hdcp_retirement(struct drm_crtc *crtc,
+				    struct drm_atomic_state *state,
+				    const struct drm_crtc_state *old,
+				    const struct drm_crtc_state *new)
+{
+	struct drm_connector *connector;
+	struct drm_connector_state *old_conn, *new_conn;
+	int i;
+
+	if (!state->allow_modeset || !old->active || !new->active ||
+	    !old->vrr_enabled || new->vrr_enabled ||
+	    !drm_atomic_crtc_needs_modeset(new) ||
+	    hweight32(old->connector_mask) != 1 ||
+	    old->connector_mask != new->connector_mask)
+		return false;
+
+	for_each_oldnew_connector_in_state(state, connector, old_conn, new_conn, i) {
+		if (connector->connector_type == DRM_MODE_CONNECTOR_HDMIA &&
+		    drm_connector_mask(connector) == old->connector_mask &&
+		    old_conn->crtc == crtc && new_conn->crtc == crtc &&
+		    old_conn->content_protection == DRM_MODE_CONTENT_PROTECTION_UNDESIRED &&
+		    new_conn->content_protection == DRM_MODE_CONTENT_PROTECTION_DESIRED)
+			return true;
+	}
+	return false;
+}
+
 static int vop2_crtc_atomic_check(struct drm_crtc *crtc,
 				  struct drm_atomic_state *state)
 {
@@ -11193,6 +11546,98 @@ static int vop2_crtc_atomic_check(struct drm_crtc *crtc,
 	struct rockchip_crtc_state *old_vcstate = to_rockchip_crtc_state(old_crtc_state);
 	struct drm_display_mode *adjusted_mode = &new_crtc_state->adjusted_mode;
 
+	/* Active startup is conventional, not a seamless cadence change.
+	 * It is legal only for the existing single attached HDMI owner,
+	 * inactive AFR state and an eligible proposed AFR modeset.
+	 */
+	if (new_vcstate->afr_initial_arm &&
+	    (!old_crtc_state->active || old_crtc_state->vrr_enabled ||
+	     old_vcstate->afr_game_vrr || !new_crtc_state->active ||
+	     !new_crtc_state->vrr_enabled || !new_vcstate->afr_game_vrr ||
+	     !drm_atomic_crtc_needs_modeset(new_crtc_state) ||
+	     hweight32(old_crtc_state->connector_mask) != 1 ||
+	     old_crtc_state->connector_mask != new_crtc_state->connector_mask ||
+	     !output_if_is_hdmi(new_vcstate->output_if) ||
+	     afr_vop2_requested_key(new_vcstate) != afr_vop2_base_key(adjusted_mode)))
+		return -EINVAL;
+
+	/* Initial enable/disable is a conventional transaction. Target
+	 * updates are permitted only within the already active base mode.
+	 * Validation touches only the proposed AFR state.
+	 */
+	if (new_vcstate->afr_game_vrr &&
+	    (!new_crtc_state->active || !new_crtc_state->vrr_enabled)) {
+		new_vcstate->afr_game_vrr = false;
+		new_vcstate->min_refresh_rate = 0;
+		new_vcstate->max_refresh_rate = 0;
+	}
+	if (new_vcstate->afr_requested_rate &&
+	    (!new_crtc_state->active || !new_crtc_state->vrr_enabled)) {
+		if (!old_vcstate->afr_game_vrr) return -EINVAL;
+		new_vcstate->afr_requested_rate = 0;
+	}
+	if (new_vcstate->afr_requested_rate && !new_vcstate->afr_game_vrr)
+		return -EINVAL;
+	if (old_vcstate->afr_game_vrr &&
+	    new_crtc_state->active && !drm_atomic_crtc_needs_modeset(new_crtc_state) &&
+	    (READ_ONCE(vp->afr_timing_fault) ||
+	     !rockchip_afr_game_active(crtc)))
+		return -EIO;
+	/* An ordinary OFF or conventional modeset can always retire
+	 * the private tag carried by the duplicated old state. */
+	if (!new_vcstate->afr_requested_rate && afr_staged_rate(new_vcstate->request_refresh_rate)) {
+		if (old_vcstate->afr_game_vrr &&
+		    (!new_crtc_state->active || !new_crtc_state->vrr_enabled))
+			new_vcstate->request_refresh_rate = 60;
+		else if (!new_crtc_state->active || !new_vcstate->afr_game_vrr ||
+			 !old_vcstate->afr_game_vrr ||
+			 drm_atomic_crtc_needs_modeset(new_crtc_state))
+			return -EINVAL;
+	}
+	if (new_crtc_state->active && new_vcstate->afr_game_vrr) {
+		if (!new_crtc_state->vrr_enabled || !new_vcstate->afr_requested_rate ||
+		    !output_if_is_hdmi(new_vcstate->output_if) ||
+		    !new_vcstate->bus_format ||
+		    new_vcstate->dsc_enable || new_vcstate->hdmi_vrr.next_tfr_val)
+            return -EINVAL;
+        {
+            struct afr_media_plan plan;
+
+            if (afr_vop2_plan(vp,new_vcstate,adjusted_mode,&plan))
+                return -EINVAL;
+        }
+		if (old_vcstate->afr_game_vrr && !drm_atomic_crtc_needs_modeset(new_crtc_state) &&
+		    !!old_vcstate->afr_requested_rate != !!new_vcstate->afr_requested_rate)
+			return -EINVAL;
+		/* A cadence-only transaction cannot change the wire format. */
+		if (old_vcstate->afr_game_vrr &&
+		    !drm_atomic_crtc_needs_modeset(new_crtc_state) &&
+		    !afr_same_wire_format(old_vcstate->bus_format, new_vcstate->bus_format))
+			return -EINVAL;
+		if (old_vcstate->afr_game_vrr &&
+		    !drm_atomic_crtc_needs_modeset(new_crtc_state) &&
+		    afr_vop2_requested_key(old_vcstate) != afr_vop2_requested_key(new_vcstate)) {
+			int status = afr_cadence_port_status(vp, afr_vop2_requested_key(old_vcstate));
+
+			if (status)
+				return status;
+		}
+		if (!old_vcstate->afr_game_vrr || drm_atomic_crtc_needs_modeset(new_crtc_state)) {
+			if (!drm_atomic_crtc_needs_modeset(new_crtc_state) ||
+			    afr_vop2_requested_key(new_vcstate) != afr_vop2_base_key(adjusted_mode))
+				return -EINVAL;
+		}
+	} else if (old_vcstate->afr_game_vrr && new_crtc_state->active) {
+		int status = rockchip_afr_game_active(crtc) ?
+			afr_cadence_port_status(vp, afr_vop2_base_key(&old_crtc_state->adjusted_mode)) : -EIO;
+
+		if (!drm_atomic_crtc_needs_modeset(new_crtc_state))
+			return -EINVAL;
+		if (status && status != -EIO &&
+		    !afr_vop2_hdcp_retirement(crtc, state, old_crtc_state, new_crtc_state))
+			return status;
+	}
+
 	if (vop2_has_feature(vop2, VOP_FEATURE_SPLICE)) {
 		if (adjusted_mode->hdisplay > VOP2_MAX_VP_OUTPUT_WIDTH) {
 			new_vcstate->splice_mode = true;
@@ -11202,7 +11647,8 @@ static int vop2_crtc_atomic_check(struct drm_crtc *crtc,
 		}
 	}
 
-	if (old_vcstate->request_refresh_rate != new_vcstate->request_refresh_rate)
+	if (old_vcstate->request_refresh_rate != new_vcstate->request_refresh_rate ||
+	    old_vcstate->afr_requested_rate != new_vcstate->afr_requested_rate)
 		vp->refresh_rate_change = true;
 	else if ((new_crtc_state->active_changed || new_crtc_state->mode_changed) &&
 		 (new_vcstate->request_refresh_rate >= new_vcstate->min_refresh_rate &&
@@ -12891,6 +13337,54 @@ vop2_crtc_update_vrr_timing(struct drm_crtc *crtc, unsigned int new_vtotal, unsi
 	rockchip_connector_update_vfp_for_vrr(crtc, adjust_mode, new_vfp);
 }
 
+#include "afr_vtem.h"
+
+/* Stage integer VTotal within the committed signalling and cadence lifecycle.
+ * Reuse vendor field
+ * definitions and connector timing callback, not a parallel MMIO path.
+ */
+static int __maybe_unused
+afr_vop2_stage_integer_vtotal(struct drm_crtc *crtc,
+                              const struct afr_vrr_input *in,
+                              struct afr_media_plan *plan)
+{
+	struct rockchip_crtc_state *vcstate;
+	struct vop2_video_port *vp;
+	struct vop2 *vop2;
+	struct drm_display_mode *mode;
+	int ret;
+
+	ret = afr_vrr_base_check(in);
+	if (ret)
+		return ret;
+	if (!crtc || !crtc->state || !crtc->state->active)
+		return -EINVAL;
+	vcstate = to_rockchip_crtc_state(crtc->state);
+	vp = to_vop2_video_port(crtc);
+	vop2 = vp->vop2;
+	mode = &crtc->state->adjusted_mode;
+	if (vop2->version != VOP_VERSION_RK3588 ||
+	    !output_if_is_hdmi(vcstate->output_if) ||
+	    vcstate->hdmi_vrr.next_tfr_val || vcstate->dsc_enable ||
+	    mode->crtc_clock != in->clock_khz ||
+	    mode->crtc_hdisplay != in->width ||
+	    mode->crtc_vdisplay != in->height ||
+	    mode->crtc_htotal != in->htotal ||
+	    mode->crtc_vtotal != in->vtotal ||
+	    mode->crtc_vsync_start - mode->crtc_vdisplay != in->vfp)
+		return -EOPNOTSUPP;
+	ret=afr_vop2_plan(vp,vcstate,mode,plan);
+	if (ret) return ret;
+	if (plan->remainder)
+		return 0; /* arm_port stages the initial fractional line total */
+	if (READ_ONCE(vp->afr_cadence.staged))
+		afr_media_stop_before_integer(vp);
+	VOP_MODULE_SET(vop2, vp, sw_dsp_vtotal_imd, 1);
+	vop2_crtc_update_vrr_timing(crtc,plan->floor_lines,
+		in->vfp+plan->floor_lines-in->vtotal);
+	return 0;
+}
+
 static void vop2_crtc_vfp_seamless_switch(struct drm_crtc *crtc)
 {
 	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
@@ -13108,6 +13602,66 @@ static void vop2_crtc_atomic_begin(struct drm_crtc *crtc, struct drm_atomic_stat
 	bool hdr10_at_splice_mode = false;
 	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
 
+	if (vcstate->afr_game_vrr) {
+		struct drm_crtc_state *old = drm_atomic_get_old_crtc_state(state, crtc);
+		const struct rockchip_crtc_state *os = to_rockchip_crtc_state(old);
+		struct drm_display_mode *m = &crtc->state->adjusted_mode;
+
+		if (drm_atomic_crtc_needs_modeset(crtc->state)) {
+			if (!vp->afr_vblank_ref || !rockchip_afr_game_active(crtc) ||
+			    READ_ONCE(vp->afr_timing_fault)) {
+				WRITE_ONCE(vp->afr_timing_fault, true);
+				DRM_ERROR("AFR: initial live activation refused; conventional recovery required\n");
+			} else {
+				struct afr_media_plan plan;
+
+				if (afr_vop2_plan(vp,vcstate,m,&plan))
+					WRITE_ONCE(vp->afr_timing_fault, true);
+				else
+					afr_cadence_arm_port_internal(vp,0,
+						vcstate->afr_requested_rate,false,0,0,&plan);
+			}
+		} else if (os->afr_game_vrr &&
+		    afr_vop2_requested_key(os) != afr_vop2_requested_key(vcstate)) {
+			struct afr_vrr_input in = {
+				.opt_in = true, .connected = rockchip_afr_game_active(crtc),
+				.hdmi_qp = true, .edid_valid = true, .sink_vrr = true,
+				.same_link = true, .same_format = true, .same_mode = true,
+				.progressive = true, .single_output = true,
+				.qms_active = !!vcstate->hdmi_vrr.next_tfr_val,
+				.dsc = vcstate->dsc_enable,
+				.sink_min_hz = vcstate->min_refresh_rate,
+				.sink_max_hz = vcstate->max_refresh_rate,
+				.width = m->crtc_hdisplay, .height = m->crtc_vdisplay,
+				.clock_khz = m->crtc_clock, .htotal = m->crtc_htotal,
+				.vtotal = m->crtc_vtotal,
+				.vfp = m->crtc_vsync_start - m->crtc_vdisplay,
+				.requested_hz = vcstate->request_refresh_rate,
+			};
+
+			/* DRM count is sampled outside irq_lock before any timing
+			 * write. A racing/missed event invalidates the first-run
+			 * candidate by sequence rather than inventing a timestamp. */
+			struct afr_media_plan plan;
+			u64 previous_seq = drm_crtc_vblank_count(crtc);
+
+			if (READ_ONCE(vp->afr_timing_fault) ||
+			    afr_vop2_stage_integer_vtotal(crtc, &in, &plan)) {
+				WRITE_ONCE(vp->afr_timing_fault, true);
+				DRM_ERROR("AFR: timing update refused; conventional recovery required\n");
+			} else {
+				afr_cadence_arm_port_internal(vp,0,
+						vcstate->afr_requested_rate,true,previous_seq,ktime_get_ns(),&plan);
+								if (vcstate->afr_requested_rate)
+					DRM_DEV_INFO(vop2->dev,"AFR: VTotal staged for rate key %llx; not yet measured\n",
+						(unsigned long long)afr_vop2_requested_key(vcstate));
+				else
+					DRM_DEV_INFO(vop2->dev,"AFR: VTotal staged for %dHz; not yet measured\n",
+						vcstate->request_refresh_rate);
+			}
+		}
+	}
+
 	/* sharp must work in yuv color space */
 	if (post_sharp_enabled(crtc))
 		vcstate->yuv_overlay = true;
@@ -13142,7 +13696,8 @@ static void vop2_crtc_atomic_begin(struct drm_crtc *crtc, struct drm_atomic_stat
 			vop2_wait_for_scan_timing_max_to_assigned_line(vp, current_line, assigned_line);
 	}
 
-	if (vop2->version == VOP_VERSION_RK3588 || vop2->version == VOP_VERSION_RK3576)
+	if (!vcstate->afr_game_vrr &&
+	    (vop2->version == VOP_VERSION_RK3588 || vop2->version == VOP_VERSION_RK3576))
 		vop2_crtc_update_vrr(crtc);
 
 	/* Process cluster sub windows overlay. */
@@ -14075,6 +14630,7 @@ static struct drm_crtc_state *vop2_crtc_duplicate_state(struct drm_crtc *crtc)
 		drm_property_blob_get(vcstate->dimming_data);
 
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &vcstate->base);
+	vcstate->afr_initial_arm = false;
 	return &vcstate->base;
 }
 
@@ -14192,6 +14748,152 @@ static const char *const *vop2_crtc_get_crc_sources(struct drm_crtc *crtc, size_
 	}
 }
 
+static u64 afr_get_witness(struct drm_crtc *crtc,
+			   const struct drm_crtc_state *state, unsigned int version)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	const struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(state);
+	unsigned long flags;
+	unsigned int status, hz = 0, generation;
+	u64 confirmed_ns = 0;
+	bool requested = state->active && state->vrr_enabled && vcstate->afr_game_vrr;
+	bool live = requested && rockchip_afr_game_active(crtc);
+	u64 key=afr_vop2_requested_key(vcstate);
+	bool generic=!!vcstate->afr_requested_rate;
+
+	spin_lock_irqsave(&vp->vop2->irq_lock, flags);
+	generation = vp->afr_generation;
+	status = AFR_WITNESS_OFF;
+	if (requested && ((version==3)==generic)) {
+		hz = vcstate->request_refresh_rate;
+		if (!live || READ_ONCE(vp->afr_timing_fault)) {
+			status = AFR_WITNESS_FAILED;
+		} else if (vp->afr_cadence.rate_key != key) {
+			/* A swapped state must not publish an earlier target. */
+			status = AFR_WITNESS_PENDING;
+		} else {
+			switch (afr_cadence_read(&vp->afr_cadence, ktime_get_ns())) {
+			case AFR_CADENCE_CONFIRMED:
+				status = AFR_WITNESS_CONFIRMED;
+				confirmed_ns = vp->afr_cadence.last;
+				break;
+			case AFR_CADENCE_FAILED:
+				status = AFR_WITNESS_FAILED;
+				break;
+			default:
+				status = AFR_WITNESS_PENDING;
+				break;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&vp->vop2->irq_lock, flags);
+	if (version==3) return afr_v3_pack(status,generation,confirmed_ns);
+    if (generic && requested) return version ? afr_v2_witness_pack(AFR_WITNESS_FAILED,0,generation,0) : afr_witness_pack(AFR_WITNESS_FAILED,0,generation,0);
+    if (version)
+        return afr_v2_witness_pack(status, hz, generation, confirmed_ns);
+    if (afr_extended_rate(hz))
+        return afr_witness_pack(AFR_WITNESS_FAILED, 0, generation, 0);
+    return afr_witness_pack(status, hz, generation, confirmed_ns);
+}
+
+/* Separate provisional estimate; zero is unavailable. Never conflate
+ * this with a confirmed V1 boundary or an exact scanout latch. */
+static u64 afr_get_estimate(struct drm_crtc *crtc,
+			    const struct drm_crtc_state *state, unsigned int version)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	const struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(state);
+	unsigned long flags;
+	u64 ns = 0, now, value = 0;
+	unsigned int generation, hz;
+	enum afr_cadence_status status;
+	bool requested = state->active && state->vrr_enabled && vcstate->afr_game_vrr;
+	bool live = requested && rockchip_afr_game_active(crtc);
+	u64 key=afr_vop2_requested_key(vcstate);
+	bool generic=!!vcstate->afr_requested_rate;
+
+	spin_lock_irqsave(&vp->vop2->irq_lock, flags);
+	now = ktime_get_ns();
+	generation = vp->afr_generation;
+	hz = vcstate->request_refresh_rate;
+	status = afr_cadence_read(&vp->afr_cadence, now);
+	if (live && ((version==3)==generic) && READ_ONCE(vp->afr_imd_owned) &&
+	    !READ_ONCE(vp->afr_timing_fault) && vp->afr_cadence.rate_key == key &&
+	    (status == AFR_CADENCE_PENDING || status == AFR_CADENCE_CONFIRMED)) {
+		ns = afr_rb_first_estimate_key_ns(&vp->afr_rb,generation,key,now);
+		if (ns)
+			value = version==3 ? afr_v3_pack(1,generation,ns) : version ? afr_v2_boundary_pack(1, 0, hz, generation, ns) :
+                           afr_extended_rate(hz) ? 0 : afr_boundary_pack(1, 0, hz, generation, ns);
+	}
+	spin_unlock_irqrestore(&vp->vop2->irq_lock, flags);
+	return value;
+}
+
+static u64 afr_get_boundary(struct drm_crtc *crtc,
+			    const struct drm_crtc_state *state, unsigned int version)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	const struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(state);
+	unsigned long flags;
+	u64 ns = 0;
+	unsigned int hz = 0, generation, valid = 0, ambiguous = 0;
+	bool requested = state->active && state->vrr_enabled && vcstate->afr_game_vrr;
+	bool live = requested && rockchip_afr_game_active(crtc);
+	u64 key=afr_vop2_requested_key(vcstate);
+	bool generic=!!vcstate->afr_requested_rate;
+
+	spin_lock_irqsave(&vp->vop2->irq_lock, flags);
+	generation = vp->afr_generation;
+	if (requested && ((version==3)==generic)) {
+		hz = vcstate->request_refresh_rate;
+		if (!live || READ_ONCE(vp->afr_timing_fault)) {
+			ambiguous = 1;
+		} else if (vp->afr_rb.generation == generation &&
+			   vp->afr_rb.cadence.rate_key == key) {
+			ambiguous = vp->afr_rb.state == AFR_RB_AMBIGUOUS;
+			if (vp->afr_cadence.rate_key == key &&
+			    afr_cadence_read(&vp->afr_cadence, ktime_get_ns()) ==
+			    AFR_CADENCE_CONFIRMED) {
+				ns = afr_rb_verified_key_ns(&vp->afr_rb, generation, key,
+							vp->afr_cadence.last);
+				valid = !!ns;
+			}
+		} else if (vp->afr_boundary.rate_key == key) {
+			ambiguous = vp->afr_boundary.ambiguous;
+			if (vp->afr_cadence.rate_key == key &&
+			    afr_cadence_read(&vp->afr_cadence, ktime_get_ns()) ==
+			    AFR_CADENCE_CONFIRMED && vp->afr_boundary.valid) {
+				valid = 1;
+				ns = vp->afr_boundary.verified_ns;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&vp->vop2->irq_lock, flags);
+	if (version==3) return afr_v3_pack(valid | (!!ambiguous<<1),generation,valid?ns:0);
+    if (version)
+        return afr_v2_boundary_pack(valid, ambiguous, hz, generation, ns);
+    return afr_extended_rate(hz) ? 0 : afr_boundary_pack(valid, ambiguous, hz, generation, ns);
+}
+
+/* A live capability, not an EDID mode or a promise of sink continuity. */
+static u64 afr_get_rate_caps(struct drm_crtc *crtc,
+                             const struct drm_crtc_state *state)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	const struct rockchip_crtc_state *s = to_rockchip_crtc_state(state);
+	const struct drm_display_mode *m = &state->adjusted_mode;
+
+	if (!state->active || !state->vrr_enabled || !s->afr_game_vrr || s->afr_requested_rate ||
+	    READ_ONCE(vp->afr_timing_fault) || !rockchip_afr_game_active(crtc) ||
+	    !afr_base60_timing(m->crtc_hdisplay, m->crtc_vdisplay,
+				m->crtc_clock, m->crtc_htotal, m->crtc_vtotal,
+				m->crtc_vsync_start - m->crtc_vdisplay))
+		return 0;
+	return afr_transport_rate_mask(m->crtc_clock, m->crtc_htotal,
+			m->crtc_vtotal, vp->regs->dsp_vtotal.mask,
+			s->min_refresh_rate, s->max_refresh_rate);
+}
+
 static int vop2_crtc_atomic_get_property(struct drm_crtc *crtc,
 					 const struct drm_crtc_state *state,
 					 struct drm_property *property,
@@ -14203,6 +14905,55 @@ static int vop2_crtc_atomic_get_property(struct drm_crtc *crtc,
 	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(state);
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
 	struct vop2 *vop2 = vp->vop2;
+
+	if (property == vp->afr_initial_arm_prop) {
+		*val = 0; /* request, not persistent state */
+		return 0;
+	}
+	if (property == vp->afr_rate_v3_prop) {
+		*val=state->active && state->vrr_enabled && vcstate->afr_game_vrr ? vcstate->afr_requested_rate : 0;
+		return 0;
+	}
+	if (property == vp->afr_witness_v3_prop) {
+		*val=afr_get_witness(crtc,state,3);
+		return 0;
+	}
+	if (property == vp->afr_boundary_v3_prop) {
+		*val=afr_get_boundary(crtc,state,3);
+		return 0;
+	}
+	if (property == vp->afr_estimate_v3_prop) {
+		*val=afr_get_estimate(crtc,state,3);
+		return 0;
+	}
+	if (property == vp->afr_rate_caps_prop) {
+		*val = afr_get_rate_caps(crtc, state);
+		return 0;
+	}
+	if (property == vp->afr_witness_v2_prop) {
+		*val = afr_get_witness(crtc, state, true);
+		return 0;
+	}
+	if (property == vp->afr_boundary_v2_prop) {
+		*val = afr_get_boundary(crtc, state, true);
+		return 0;
+	}
+	if (property == vp->afr_estimate_v2_prop) {
+		*val = afr_get_estimate(crtc, state, true);
+		return 0;
+	}
+	if (property == vp->afr_estimate_prop) {
+		*val = afr_get_estimate(crtc, state, false);
+		return 0;
+	}
+	if (property == vp->afr_boundary_prop) {
+		*val = afr_get_boundary(crtc, state, false);
+		return 0;
+	}
+	if (property == vp->afr_witness_prop) {
+		*val = afr_get_witness(crtc, state, false);
+		return 0;
+	}
 
 	if (property == mode_config->tv_left_margin_property) {
 		*val = vcstate->left_margin;
@@ -14240,8 +14991,18 @@ static int vop2_crtc_atomic_get_property(struct drm_crtc *crtc,
 		return 0;
 	}
 
+	if (property == vp->afr_media_rate_v2_prop) {
+        *val = afr_extended_rate(vcstate->request_refresh_rate) ?
+            afr_rate_code(vcstate->request_refresh_rate) : 0;
+        return 0;
+    }
+    if (property == vp->afr_media_rate_prop) {
+        *val = vcstate->request_refresh_rate == AFR_RATE_5994 ?
+			AFR_MEDIA_5994 : AFR_MEDIA_OFF;
+		return 0;
+	}
 	if (property == vp->variable_refresh_rate_prop) {
-		*val = vcstate->request_refresh_rate;
+		*val = afr_staged_rate(vcstate->request_refresh_rate) ? 60 : vcstate->request_refresh_rate;
 		return 0;
 	}
 
@@ -14309,6 +15070,30 @@ static int vop2_crtc_atomic_set_property(struct drm_crtc *crtc,
 	const struct vop2_data *vop2_data = vop2->data;
 	bool replaced = false;
 	int ret;
+
+	/* An active bootloader/graphics handoff needs a real modeset to
+	 * initialize HDMI signalling. Set the proposed flag before the DRM
+	 * helper collects affected connectors, bridges and planes. No IO here.
+	 * The final CRTC check must still prove AFR eligibility.
+	 */
+	if (property == vp->afr_initial_arm_prop) {
+		if (val != 1)
+			return -EINVAL;
+		vcstate->afr_initial_arm = true;
+		state->mode_changed = true;
+		return 0;
+	}
+
+	/* Dynamic read-only property: DRM immutable properties bypass the
+	 * atomic getter, so explicitly reject all setter calls instead. */
+	if (property == vp->afr_witness_prop || property == vp->afr_boundary_prop ||
+	    property == vp->afr_estimate_prop ||
+        property == vp->afr_witness_v2_prop ||
+        property == vp->afr_boundary_v2_prop ||
+        property == vp->afr_estimate_v2_prop ||
+        property == vp->afr_witness_v3_prop || property == vp->afr_boundary_v3_prop ||
+        property == vp->afr_estimate_v3_prop || property == vp->afr_rate_caps_prop)
+        return -EPERM;
 
 	if (property == mode_config->tv_left_margin_property) {
 		if (vcstate->sharp_en) {
@@ -14381,7 +15166,32 @@ static int vop2_crtc_atomic_set_property(struct drm_crtc *crtc,
 		return 0;
 	}
 
+	if (property == vp->afr_rate_v3_prop) {
+        if (val && !afr_key_valid(val)) return -EINVAL;
+        vcstate->afr_requested_rate=val;
+        return 0;
+    }
+	if (property == vp->afr_media_rate_v2_prop) {
+        if (val != 0 && val != 4 && val != 5)
+            return -EINVAL;
+        if (val)
+            vcstate->request_refresh_rate = afr_rate_tag(val);
+        else if (afr_extended_rate(vcstate->request_refresh_rate))
+            vcstate->request_refresh_rate = 60;
+        return 0;
+    }
+    if (property == vp->afr_media_rate_prop) {
+        if (val != 0 && val != AFR_MEDIA_5994)
+			return -EINVAL;
+		if (val == AFR_MEDIA_5994)
+			vcstate->request_refresh_rate = AFR_RATE_5994;
+		else if (vcstate->request_refresh_rate == AFR_RATE_5994)
+			vcstate->request_refresh_rate = 60;
+		return 0;
+	}
 	if (property == vp->variable_refresh_rate_prop) {
+		if (val == AFR_RATE_5994 || val == AFR_TAG_48 || val == AFR_TAG_47952)
+			return -EINVAL;
 		vcstate->request_refresh_rate = val;
 		return 0;
 	}
@@ -14785,13 +15595,18 @@ static irqreturn_t vop2_isr(int irq, void *data)
 		}
 
 		if (active_irqs & FS_FIELD_INTR) {
+		struct afr_vblank_sample sample = {0};
+
 			rockchip_drm_dbg(vop2->dev, VOP_DEBUG_VSYNC, "vsync_vp%d", vp->id);
 			vop2_wb_handler(vp);
 			if (likely(!vp->skip_vsync) || (vp->layer_sel_update == false)) {
-				drm_crtc_handle_vblank(crtc);
+				sample = afr_deliver_vblank(vp, crtc);
 				vop2_handle_vblank(vop2, crtc);
+			} else {
+				afr_boundary_skipped(vp);
 			}
-			vop2_frac_mvrr_update(crtc, vp);
+			afr_cadence_frame_port(vp, &sample);
+		vop2_frac_mvrr_update(crtc, vp);
 			active_irqs &= ~FS_FIELD_INTR;
 			ret = IRQ_HANDLED;
 		}
@@ -14993,9 +15808,12 @@ static irqreturn_t vop3_vp_isr(int irq, void *data)
 	}
 
 	if (active_irqs & FS_FIELD_INTR) {
+		struct afr_vblank_sample sample = {0};
+
 		rockchip_drm_dbg(vop2->dev, VOP_DEBUG_VSYNC, "vsync_vp%d", vp->id);
-		drm_crtc_handle_vblank(crtc);
+		sample = afr_deliver_vblank(vp, crtc);
 		vop2_handle_vblank(vop2, crtc);
+		afr_cadence_frame_port(vp, &sample);
 		vop2_frac_mvrr_update(crtc, vp);
 		active_irqs &= ~FS_FIELD_INTR;
 		ret = IRQ_HANDLED;
@@ -15565,6 +16383,83 @@ static int vop2_crtc_create_vrr_property(struct vop2 *vop2, struct drm_crtc *crt
 	}
 	vp->min_refresh_rate_prop = prop;
 	drm_object_attach_property(&crtc->base, vp->min_refresh_rate_prop, 0);
+
+	if (vop2->version == VOP_VERSION_RK3588) {
+		prop = drm_property_create_range(vop2->drm_dev, 0,
+						 AFR_WITNESS_PROPERTY, 0, U64_MAX);
+		if (!prop)
+			return -ENOMEM;
+		vp->afr_witness_prop = prop;
+		drm_object_attach_property(&crtc->base, prop, 0);
+		prop = drm_property_create_range(vop2->drm_dev, 0,
+						 AFR_BOUNDARY_PROPERTY, 0, U64_MAX);
+		if (!prop)
+			return -ENOMEM;
+		vp->afr_boundary_prop = prop;
+		drm_object_attach_property(&crtc->base, prop, 0);
+		prop = drm_property_create_range(vop2->drm_dev, 0,
+						 "MEDIA_VRR_APPLIED_ESTIMATE_V1", 0, U64_MAX);
+		if (!prop)
+			return -ENOMEM;
+		vp->afr_estimate_prop = prop;
+		drm_object_attach_property(&crtc->base, prop, 0);
+		prop = drm_property_create_range(vop2->drm_dev, 0,
+						 "MEDIA_VRR_RATE_ID", 0, AFR_MEDIA_5994);
+		if (!prop)
+			return -ENOMEM;
+		vp->afr_media_rate_prop = prop;
+		drm_object_attach_property(&crtc->base, prop, 0);
+		prop = drm_property_create_range(vop2->drm_dev, 0, AFR_V2_WITNESS_PROPERTY, 0, U64_MAX);
+		if (!prop)
+			return -ENOMEM;
+		vp->afr_witness_v2_prop = prop;
+		drm_object_attach_property(&crtc->base, prop, 0);
+		prop = drm_property_create_range(vop2->drm_dev, 0, AFR_V2_BOUNDARY_PROPERTY, 0, U64_MAX);
+		if (!prop)
+			return -ENOMEM;
+		vp->afr_boundary_v2_prop = prop;
+		drm_object_attach_property(&crtc->base, prop, 0);
+		prop = drm_property_create_range(vop2->drm_dev, 0, AFR_V2_ESTIMATE_PROPERTY, 0, U64_MAX);
+		if (!prop)
+			return -ENOMEM;
+		vp->afr_estimate_v2_prop = prop;
+		drm_object_attach_property(&crtc->base, prop, 0);
+		prop = drm_property_create_range(vop2->drm_dev, 0, AFR_V2_REQUEST_PROPERTY, 0, 5);
+		if (!prop)
+			return -ENOMEM;
+		vp->afr_media_rate_v2_prop = prop;
+		drm_object_attach_property(&crtc->base, prop, 0);
+		prop = drm_property_create_range(vop2->drm_dev, 0, AFR_V3_RATE_PROPERTY, 0, U64_MAX);
+		if (!prop) return -ENOMEM;
+		vp->afr_rate_v3_prop=prop;
+		drm_object_attach_property(&crtc->base,prop,0);
+		prop = drm_property_create_range(vop2->drm_dev, 0, AFR_V3_WITNESS_PROPERTY, 0, U64_MAX);
+		if (!prop) return -ENOMEM;
+		vp->afr_witness_v3_prop=prop;
+		drm_object_attach_property(&crtc->base,prop,0);
+		prop = drm_property_create_range(vop2->drm_dev, 0, AFR_V3_BOUNDARY_PROPERTY, 0, U64_MAX);
+		if (!prop) return -ENOMEM;
+		vp->afr_boundary_v3_prop=prop;
+		drm_object_attach_property(&crtc->base,prop,0);
+		prop = drm_property_create_range(vop2->drm_dev, 0, AFR_V3_ESTIMATE_PROPERTY, 0, U64_MAX);
+		if (!prop) return -ENOMEM;
+		vp->afr_estimate_v3_prop=prop;
+		drm_object_attach_property(&crtc->base,prop,0);
+
+		prop = drm_property_create_range(vop2->drm_dev, 0,
+						 AFR_RATE_CAPS_PROPERTY, 0,
+						 AFR_RATE_CAPS_KNOWN_MASK);
+		if (!prop)
+			return -ENOMEM;
+		vp->afr_rate_caps_prop = prop;
+		drm_object_attach_property(&crtc->base, prop, 0);
+		prop = drm_property_create_range(vop2->drm_dev, DRM_MODE_PROP_ATOMIC,
+						 "MEDIA_VRR_INITIAL_ARM_V1", 0, 1);
+		if (!prop)
+			return -ENOMEM;
+		vp->afr_initial_arm_prop = prop;
+		drm_object_attach_property(&crtc->base, prop, 0);
+	}
 
 	return 0;
 }

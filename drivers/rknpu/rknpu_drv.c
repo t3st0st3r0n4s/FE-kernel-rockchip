@@ -4,6 +4,8 @@
  * Author: Felix Zeng <felix.zeng@rock-chips.com>
  */
 
+#include <linux/sysfs.h>
+#include <linux/math64.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/fs.h>
@@ -1245,6 +1247,30 @@ static int rknpu_get_invalid_core_mask(struct device *dev)
 	return (int)invalid_core_mask;
 }
 
+
+/* Read the same completed accounting window as the existing debugger. */
+static ssize_t core_load_show(struct device *dev,
+                              struct device_attribute *attr, char *buf)
+{
+    struct rknpu_device *rknpu_dev = dev_get_drvdata(dev);
+    unsigned long flags;
+    ssize_t len = 0;
+    int i;
+
+    spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+    for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
+        u64 busy = rknpu_dev->subcore_datas[i].timer.total_busy_time;
+        unsigned int load = min_t(u64, 100,
+            div_u64(busy, RKNPU_LOAD_INTERVAL / 100));
+
+        len += sysfs_emit_at(buf, len, "%s%u", i ? " " : "", load);
+    }
+    spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+
+    return len + sysfs_emit_at(buf, len, "\n");
+}
+static DEVICE_ATTR_RO(core_load);
+
 static int rknpu_probe(struct platform_device *pdev)
 {
 	struct resource *res = NULL;
@@ -1511,6 +1537,10 @@ static int rknpu_probe(struct platform_device *pdev)
 	rknpu_debugger_init(rknpu_dev);
 	rknpu_init_timer(rknpu_dev);
 
+	ret = device_create_file(dev, &dev_attr_core_load);
+	if (ret)
+		dev_warn(dev, "failed to expose NPU core load: %d\n", ret);
+
 	return 0;
 
 err_remove_wq:
@@ -1537,6 +1567,7 @@ static int rknpu_remove(struct platform_device *pdev)
 	struct rknpu_device *rknpu_dev = platform_get_drvdata(pdev);
 	int i = 0;
 
+	device_remove_file(&pdev->dev, &dev_attr_core_load);
 	cancel_delayed_work_sync(&rknpu_dev->power_off_work);
 	destroy_workqueue(rknpu_dev->power_off_wq);
 

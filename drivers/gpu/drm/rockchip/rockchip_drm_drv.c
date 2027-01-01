@@ -864,6 +864,31 @@ EXPORT_SYMBOL(rockchip_drm_of_find_possible_crtcs);
 static DEFINE_MUTEX(rockchip_drm_sub_dev_lock);
 static LIST_HEAD(rockchip_drm_sub_dev_list);
 
+#include "afr_media_wire.h"
+
+bool rockchip_afr_game_active(struct drm_crtc *crtc)
+{
+	struct rockchip_drm_sub_dev *sub_dev;
+	bool ready = false;
+	unsigned int count = 0;
+
+	mutex_lock(&rockchip_drm_sub_dev_lock);
+	list_for_each_entry(sub_dev, &rockchip_drm_sub_dev_list, list) {
+		if (!sub_dev->connector || !sub_dev->connector->state ||
+		    sub_dev->connector->state->crtc != crtc)
+			continue;
+		count++;
+		ready = sub_dev->connector->status == connector_status_connected &&
+			sub_dev->afr_game_active && sub_dev->afr_game_active(sub_dev) &&
+			((!to_rockchip_crtc_state(crtc->state)->afr_requested_rate &&
+			  !afr_staged_rate(to_rockchip_crtc_state(crtc->state)->request_refresh_rate)) ||
+			 !sub_dev->update_vfp_for_vrr);
+	}
+	mutex_unlock(&rockchip_drm_sub_dev_lock);
+	return count == 1 && ready;
+}
+EXPORT_SYMBOL_GPL(rockchip_afr_game_active);
+
 void rockchip_connector_update_vfp_for_vrr(struct drm_crtc *crtc, struct drm_display_mode *mode,
 					   int vfp)
 {
@@ -1473,7 +1498,8 @@ static void parse_hdmi_forum_scds(struct rockchip_drm_hdmi21_data *hdmi21_data, 
 		hdmi21_data->vrr_cap.cinema_vrr = hf_scds[8] & DRM_EDID_CINEMA_VRR;
 	}
 
-	if (cea_db_payload_len(hf_scds) >= 11) {
+	/* Both VRR bound bytes are present with a ten-byte payload. */
+	if (cea_db_payload_len(hf_scds) >= 10) {
 		hdmi21_data->vrr_cap.vrr_min = hf_scds[9] & DRM_EDID_VRR_MIN_MASK;
 		hdmi21_data->vrr_cap.vrr_max =
 			(hf_scds[9] & DRM_EDID_VRR_MAX_UPPER_MASK) << 2 | hf_scds[10];
