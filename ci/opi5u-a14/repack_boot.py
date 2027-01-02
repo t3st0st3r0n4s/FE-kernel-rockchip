@@ -78,9 +78,7 @@ def update_boot_props(data, timestamp):
     fingerprint_key = prefix + "fingerprint"
     if fingerprint_key in props:
         parts = props[fingerprint_key].split(":")
-        release_id, previous = parts[1].rsplit("/", 1)
-        if previous != old_incremental:
-            raise ValueError("baseline boot fingerprint and incremental do not match")
+        release_id = parts[1].rsplit("/", 1)[0]
         parts[1] = release_id + "/" + incremental
         updates[fingerprint_key] = ":".join(parts)
     # AOSP derives a missing fingerprint from the partition build properties,

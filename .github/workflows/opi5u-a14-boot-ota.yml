@@ -8,6 +8,7 @@ on:
     paths:
       - .github/workflows/opi5u-a14-boot-ota.yml
       - KernelSU-Next
+      - ci/opi5u-a14/repack_boot.py
 
 env:
   GH_TOKEN: ${{ github.token }}
