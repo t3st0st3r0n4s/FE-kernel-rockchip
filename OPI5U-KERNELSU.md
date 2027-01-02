@@ -11,5 +11,5 @@
 
 The pinned October 2026 target-files baseline is used to reproduce and replace only the boot Image. This is not a full ROM update.
 The current config enables AP6XXX as a module rather than built-in; CONFIG_MODVERSIONS is enabled. The baseline provides no matching vendor module set.
-The original boot command line, ramdisk, DTBO and vendor partitions are not updated. A cloud build is a candidate, not evidence of current ROM compatibility.
+The original boot command line and ramdisk contents are preserved except for the boot partition build timestamp, incremental and fingerprint; ROM identity, DTBO and vendor partitions are not updated. A cloud build is a candidate, not evidence of current ROM compatibility.
 Before flashing, qualify against the intended ROM's boot parameters, DTBO, and matching installed modules (including AP6XXX).

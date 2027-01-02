@@ -79,6 +79,7 @@ jobs:
           git submodule status KernelSU-Next
           test -f KernelSU-Next/kernel/Kbuild
           git -C KernelSU-Next fetch --depth=1 --tags origin
+          echo "BOOT_BUILD_TIMESTAMP=$(date -u +%s)" >> "$GITHUB_ENV"
           ccache --zero-stats
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 CC="ccache clang" opi5u_android_defconfig
           grep -qx 'CONFIG_KSU=y' .config
@@ -150,13 +151,14 @@ jobs:
           test "$KEY_PUB_SHA256" = "$CERT_PUB_SHA256"
           echo "Original A14 signing pair verified; certificate SHA256: $ACTUAL_CERT_SHA256"
 
-      - name: Reproduce baseline boot and package updated Image
+      - name: Reproduce baseline boot and package updated Image and boot identity
         shell: bash
         run: |
           set -euo pipefail
           python3 ci/opi5u-a14/repack_boot.py \
             --baseline cloud-inputs/opi5u-a14-baseline.zip \
             --kernel cloud-output/Image \
+            --build-timestamp "$BOOT_BUILD_TIMESTAMP" \
             --mkbootimg otatools/bin/mkbootimg \
             --output-boot cloud-output/boot.img \
             --output-target-files cloud-output/target-files.zip
@@ -166,7 +168,8 @@ jobs:
         run: |
           set -euo pipefail
           ota_from_target_files -v --partial boot \
-            cloud-output/target-files.zip cloud-output/opi5u-a14-boot-only.zip
+            cloud-output/target-files.zip cloud-output/opi5u-a14-boot-only.zip 2>&1 | tee cloud-output/ota.log
+          grep -F -- "--partition_timestamps boot:$BOOT_BUILD_TIMESTAMP" cloud-output/ota.log
           unzip -tq cloud-output/opi5u-a14-boot-only.zip
           unzip -p cloud-output/opi5u-a14-boot-only.zip META-INF/com/android/metadata |
             grep -qx 'ota-type=AB'
@@ -203,7 +206,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --target "$(git rev-parse HEAD)" \
             --title "RK3588 Kernel $VERSION | KernelSU Next $KSU_VERSION | opi5u A14 (candidate)" \
-            --notes "Orange Pi 5 Ultra / Android 14 rkr8. Cloud compile and boot-only packaging pass; kernel source: $GITHUB_SHA. The pinned October boot baseline retains its original ramdisk and command line; vendor modules and DTBO are not updated. Current kernel/ROM module ABI and boot compatibility must be qualified before installation. NOT FOR FLASHING until qualified." \
+            --notes "Orange Pi 5 Ultra / Android 14 rkr8. Cloud compile and boot-only packaging pass; kernel source: $GITHUB_SHA. The pinned boot baseline retains its ramdisk content except for refreshed boot build identity, and its original command line; vendor modules and DTBO are not updated. Current kernel/ROM module ABI and boot compatibility must be qualified before installation. NOT FOR FLASHING until qualified." \
             --prerelease
 
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
